@@ -258,7 +258,7 @@ describe('Phase 6: Progressive Risk-Reduction & Multi-Tier Ratchet Profit Guard'
     });
   });
 
-  describe('Part 5: Phase 8.2 / v2.0.0 Operational Improvements (24h Cooldown & Resilient Watchdog)', () => {
+  describe('Part 5: Phase 8.2 / v2.1.0 Operational Improvements (24h Cooldown & Resilient Watchdog)', () => {
     it('defines PROFIT_LOCK_COOLDOWN_MS as 24 hours (86,400,000ms) matching audited Turtle cooldown', () => {
       expect(PROFIT_LOCK_COOLDOWN_MS).toBe(24 * 60 * 60 * 1000);
     });

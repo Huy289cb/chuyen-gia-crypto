@@ -13,6 +13,12 @@ vi.mock('../../src/portfolio/hybrid-live-notice', async (importOriginal) => {
 
 import {
   HybridLiveWorker,
+  DONCHIAN_LOOKBACK_DAYS,
+  VOLUME_LOOKBACK_DAYS,
+  TURTLE_LONG_RISK_PCT,
+  TURTLE_SHORT_RISK_PCT,
+  TURTLE_MAX_SLOT_CAP_PCT,
+  TURTLE_MAX_TOTAL_EXPOSURE_PCT,
   ceilPriceToTickSize,
   computeChandelierStop,
   computeRiskParityOrderUsd,
@@ -23,8 +29,10 @@ import {
   isPositionLockedWinner,
   resolveTurtleDualRegime,
   selectTopMomentumSymbols,
+  fetchBtcDualSignal,
   type DailyKlineBar,
 } from '../../src/portfolio/hybrid-worker';
+import { VolatilityGridController } from '../../src/portfolio/volatility-grid';
 import type { LiveBroker } from '../../src/portfolio/live-broker';
 
 function makeSeriesBars(
@@ -49,7 +57,16 @@ function makeSeriesBars(
   });
 }
 
-describe('v2.0.0 Strategy: O2+O3_R3.0% @4h (Turtle20 Dual L/S)', () => {
+describe('v2.1.0 Strategy: O2+O3_R3.5% @4h (Turtle15 Dual L/S)', () => {
+  it('defines calibrated v2.1.0 CandB parameters (Donchian15, AvgVol20, R3.5%/3.0%, 45% cap, 1.20x exposure)', () => {
+    expect(DONCHIAN_LOOKBACK_DAYS).toBe(15);
+    expect(VOLUME_LOOKBACK_DAYS).toBe(20);
+    expect(TURTLE_LONG_RISK_PCT).toBe(0.035);
+    expect(TURTLE_SHORT_RISK_PCT).toBe(0.030);
+    expect(TURTLE_MAX_SLOT_CAP_PCT).toBe(0.45);
+    expect(TURTLE_MAX_TOTAL_EXPOSURE_PCT).toBe(1.20);
+  });
+
   it('resolves BTC Dual-Trend regime accurately (Bull 3L, Neutral Cash, Bear 2S, Freeze gates)', () => {
     expect(resolveTurtleDualRegime({ btcPrice: 75000, btcEma20: 73000, btcEma50: 70000, btc1dReturn: 0.01 })).toMatchObject({
       mode: 'bull_trend',
@@ -99,7 +116,7 @@ describe('v2.0.0 Strategy: O2+O3_R3.0% @4h (Turtle20 Dual L/S)', () => {
   });
 
   it('enforces strict O3 (EMA20/EMA50 alignment) and O2 (Volume >= 1.25x Avg20) for both LONG and SHORT breakouts', () => {
-    // Rising trend: 100 bars from 5.0 -> 10.0, today breaks out above hi20 to 10.8
+    // Rising trend: 100 bars from 5.0 -> 10.0, today breaks out above hi15 to 10.8
     const upCloses = Array.from({ length: 100 }, (_, i) => (i < 99 ? 5.0 + i * 0.05 : 10.8));
     const upBars = makeSeriesBars(upCloses);
     const strongVolInd = computeTurtleIndicators(upBars, { rolling24hQuoteVol: 13_000_000, rolling24hRet: 0.08 });
@@ -111,7 +128,7 @@ describe('v2.0.0 Strategy: O2+O3_R3.0% @4h (Turtle20 Dual L/S)', () => {
     // Fails O2 (< 1.25x)
     expect(evaluateTurtleBreakoutCandidate('SOLUSDT', weakVolInd!, 'LONG')).toBeNull();
 
-    // Falling trend: 100 bars from 20.0 -> 10.0, today breaks below lo20 to 9.2
+    // Falling trend: 100 bars from 20.0 -> 10.0, today breaks below lo15 to 9.2
     const downCloses = Array.from({ length: 100 }, (_, i) => (i < 99 ? 20.0 - i * 0.10 : 9.2));
     const downBars = makeSeriesBars(downCloses);
     const shortInd = computeTurtleIndicators(downBars, { rolling24hQuoteVol: 15_000_000, rolling24hRet: -0.07 });
@@ -122,40 +139,92 @@ describe('v2.0.0 Strategy: O2+O3_R3.0% @4h (Turtle20 Dual L/S)', () => {
     expect(evaluateTurtleBreakoutCandidate('AVAXUSDT', squeezeInd!, 'SHORT')).toBeNull();
   });
 
-  it('computes Risk-Parity sizing (3.0% Long / 2.5% Short, 40% slot cap, 1.05x total cap) cleanly on $92.89', () => {
-    // Long: equity $92.89, risk 3.0% ($2.79), SL 10% -> raw $27.87 (< 40% cap $37.16)
+  it('computes Risk-Parity sizing (3.5% Long / 3.0% Short, 45% slot cap, 1.20x total cap) cleanly on $92.89', () => {
+    // Long: equity $92.89, risk 3.5% ($3.25), SL 10% -> raw $32.51 (< 45% cap $41.80)
     const longSz = computeRiskParityOrderUsd({
       accountEquity: 92.89,
       side: 'LONG',
       slPct: 0.10,
       activeNotionalUsd: 0,
       minNotional: 5,
-      maxEffectiveExposureUsd: 97.5,
+      maxEffectiveExposureUsd: 111.47,
     });
-    expect(longSz.allocUsd).toBeCloseTo(27.87, 1);
+    expect(longSz.allocUsd).toBeCloseTo(32.51, 1);
 
-    // Tight SL 6% -> raw 92.89*0.03/0.06 = $46.45 -> capped at 40% ($37.16)
+    // Short: equity $92.89, risk 3.0% ($2.79), SL 10% -> raw $27.87 (< 45% cap $41.80)
+    const shortSz = computeRiskParityOrderUsd({
+      accountEquity: 92.89,
+      side: 'SHORT',
+      slPct: 0.10,
+      activeNotionalUsd: 0,
+      minNotional: 5,
+      maxEffectiveExposureUsd: 111.47,
+    });
+    expect(shortSz.allocUsd).toBeCloseTo(27.87, 1);
+
+    // Tight SL 6% -> raw 92.89*0.035/0.06 = $54.19 -> capped at 45% ($41.80)
     const cappedSz = computeRiskParityOrderUsd({
       accountEquity: 92.89,
       side: 'LONG',
       slPct: 0.06,
       activeNotionalUsd: 0,
       minNotional: 5,
-      maxEffectiveExposureUsd: 97.5,
+      maxEffectiveExposureUsd: 111.47,
     });
-    expect(cappedSz.allocUsd).toBeCloseTo(37.16, 1);
+    expect(cappedSz.allocUsd).toBeCloseTo(41.80, 1);
+
+    // Total exposure 1.20x allows remaining headroom above 1.05x ($97.5 -> headroom $13.97 < 20 minNotional skip when >= $20)
+    const okBeyond105 = computeRiskParityOrderUsd({
+      accountEquity: 92.89,
+      side: 'LONG',
+      slPct: 0.10,
+      activeNotionalUsd: 97.5,
+      minNotional: 5,
+      maxEffectiveExposureUsd: 111.47,
+    });
+    expect(okBeyond105.allocUsd).toBeCloseTo(13.97, 1);
 
     // Remaining headroom below minNotional ($20) -> skipped safely (never over-sizes!)
     const skipSz = computeRiskParityOrderUsd({
       accountEquity: 92.89,
       side: 'SHORT',
       slPct: 0.14,
-      activeNotionalUsd: 85.0,
+      activeNotionalUsd: 97.5,
       minNotional: 20,
-      maxEffectiveExposureUsd: 97.5,
+      maxEffectiveExposureUsd: 111.47,
     });
     expect(skipSz.allocUsd).toBe(0);
     expect(skipSz.skipReason).toContain('minNotional');
+  });
+
+  it('decouples Donchian 15d channel from 20d average quote volume (D15 breakout ignores t-18 spike while using AvgVol20)', () => {
+    const DAY = 86_400_000;
+    const todayMidnight = Math.floor(Date.now() / DAY) * DAY;
+    const bars: DailyKlineBar[] = Array.from({ length: 100 }, (_, i) => {
+      const t = todayMidnight - (99 - i) * DAY;
+      const baseClose = i < 99 ? 5.0 + i * 0.05 : 10.4;
+      // Inject an isolated high=15.0 at completed bar index 81 (18 days prior to bar 99, outside Donchian15 [84..98])
+      // Also inject elevated quote volume at bars 79..83 (16..20 days prior) so AvgVol20 differs from AvgVol15!
+      const h = i === 81 ? 15.0 : baseClose * 1.01;
+      const l = baseClose * 0.99;
+      const qv = i >= 79 && i <= 83 ? 30_000_000 : 10_000_000;
+      return [t, String(baseClose), String(h), String(l), String(baseClose), '1000', t + DAY - 1, String(qv)];
+    });
+
+    // Prior 20 completed bars [79..98]: 5 bars * 30M + 15 bars * 10M = 300M -> avg20 = 15M!
+    // Prior 15 completed bars [84..98]: all 10M -> avg15 would have been 10M!
+    // Passing rolling24hQuoteVol = 18M => volRatio vs Avg20 = 18/15 = 1.20 (< 1.25x, must FAIL O2 even though 18/10=1.80!)
+    const indStrictVol20 = computeTurtleIndicators(bars, { rolling24hQuoteVol: 18_000_000, rolling24hRet: 0.06 });
+    expect(indStrictVol20).not.toBeNull();
+    expect(indStrictVol20!.hi15).toBeLessThan(10.4); // Ignored index 81's 15.0 high!
+    expect(indStrictVol20!.avg20QuoteVol).toBeCloseTo(15_000_000, 0);
+    expect(indStrictVol20!.volRatio).toBeCloseTo(1.2, 2);
+    expect(evaluateTurtleBreakoutCandidate('SOLUSDT', indStrictVol20!, 'LONG')).toBeNull();
+
+    // Passing rolling24hQuoteVol = 19.5M => volRatio = 19.5/15 = 1.30 >= 1.25 -> triggers D15 breakout!
+    const indPass = computeTurtleIndicators(bars, { rolling24hQuoteVol: 19_500_000, rolling24hRet: 0.06 });
+    expect(indPass).not.toBeNull();
+    expect(evaluateTurtleBreakoutCandidate('SOLUSDT', indPass!, 'LONG')).not.toBeNull();
   });
 
   it('tracks symmetric Chandelier 2.5x ATR trailing stops for LONG and SHORT and identifies >= +1% locked winners', () => {
@@ -430,6 +499,152 @@ describe('v2.0.0 Strategy: O2+O3_R3.0% @4h (Turtle20 Dual L/S)', () => {
       expect(marketOrders).toContainEqual({ symbol: 'LIVESHORTUSDT', side: 'SELL' });
     } finally {
       global.fetch = originalFetch;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('openTurtlePosition uses 1.20x TURTLE_MAX_TOTAL_EXPOSURE_PCT ceiling (allows opening between 1.05x and 1.20x headroom)', async () => {
+    const prevMaxExp = process.env.MAINNET_MAX_TOTAL_EXPOSURE_USD;
+    process.env.MAINNET_MAX_TOTAL_EXPOSURE_USD = '2000';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'turtle-lev120-test-'));
+    const worker = new HybridLiveWorker({ stateDir: tmpDir });
+    (worker as unknown as { exchangeFilters: Record<string, unknown> }).exchangeFilters = {
+      SOLUSDT: { stepSize: 0.1, tickSize: 0.01, minQty: 0.1, minNotional: 5 },
+    };
+    const submitted: Array<{ symbol: string; quantity: string }> = [];
+    (worker as unknown as { broker: LiveBroker }).broker = {
+      getMarkPrices: vi.fn().mockResolvedValue([{ symbol: 'SOLUSDT', markPrice: '10', time: Date.now() }]),
+      setLeverage: vi.fn().mockResolvedValue({ leverage: 5 }),
+      submitMarketOrder: vi.fn().mockImplementation(async (order) => {
+        submitted.push({ symbol: order.symbol, quantity: order.quantity });
+        return { orderId: 21, clientOrderId: order.clientOrderId, symbol: order.symbol, status: 'FILLED', executedQty: order.quantity, avgPrice: '10' };
+      }),
+      getOpenAlgoOrders: vi.fn().mockResolvedValue([]),
+      submitStopMarketOrder: vi.fn().mockResolvedValue({ orderId: 22, clientOrderId: 'sl', symbol: 'SOLUSDT', status: 'NEW', executedQty: '0' }),
+    } as unknown as LiveBroker;
+
+    try {
+      // Equity $100, activeNotional $104 (headroom under old 1.05x would be $1 < $5 minNotional, under 1.20x is $16 -> opens 1.6 SOL = $16!)
+      const res = await (
+        worker as unknown as {
+          openTurtlePosition: (
+            c: { symbol: string; side: 'LONG'; score: number; atr14Pct: number; slPct: number; mom15Return: number; volRatio: number; price: number },
+            equity: number,
+            ctx: { availableBalance: number; activeNotionalUsd: number }
+          ) => Promise<{ symbol: string; qty: number } | null>;
+        }
+      ).openTurtlePosition(
+        { symbol: 'SOLUSDT', side: 'LONG', score: 2.0, atr14Pct: 0.05, slPct: 0.10, mom15Return: 0.15, volRatio: 1.5, price: 10 },
+        100,
+        { availableBalance: 75, activeNotionalUsd: 104 }
+      );
+      expect(res).not.toBeNull();
+      expect(submitted[0]).toEqual({ symbol: 'SOLUSDT', quantity: '1.6' });
+    } finally {
+      if (prevMaxExp === undefined) delete process.env.MAINNET_MAX_TOTAL_EXPOSURE_USD;
+      else process.env.MAINNET_MAX_TOTAL_EXPOSURE_USD = prevMaxExp;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fetchBtcDualSignal preserves BTC klines signal when ticker/24hr times out (Promise.allSettled fallback)', async () => {
+    const btcCloses = Array.from({ length: 65 }, (_, i) => 70000 - i * 150);
+    const originalFetch = global.fetch;
+    global.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('klines') && url.includes('BTCUSDT')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(makeSeriesBars(btcCloses)) } as Response);
+      }
+      if (url.includes('ticker/24hr') && url.includes('BTCUSDT')) {
+        return Promise.reject(new Error('timeout'));
+      }
+      return originalFetch(url);
+    });
+
+    try {
+      const sig = await fetchBtcDualSignal(new VolatilityGridController());
+      expect(sig.signalAvailable).toBe(true);
+      expect(sig.btcPrice).toBeCloseTo(btcCloses[btcCloses.length - 1], 1);
+      expect(sig.btcEma50).toBeGreaterThan(0);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('openTurtlePosition falls back to mark when order.avgPrice is "0" and tick keeps non-Top30 held symbols in candle refresh', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'turtle-hardening-test-'));
+    const worker = new HybridLiveWorker({ stateDir: tmpDir });
+    (worker as unknown as { exchangeFilters: Record<string, unknown> }).exchangeFilters = {
+      SOLUSDT: { stepSize: 0.1, tickSize: 0.01, minQty: 0.1, minNotional: 5 },
+      OUTSIDE30USDT: { stepSize: 1, tickSize: 0.001, minQty: 1, minNotional: 5 },
+    };
+    const submittedStops: Array<{ symbol: string; stopPrice: string }> = [];
+    (worker as unknown as { broker: LiveBroker }).broker = {
+      getAccount: vi.fn().mockResolvedValue({
+        totalMarginBalance: '100',
+        totalWalletBalance: '100',
+        availableBalance: '90',
+        totalUnrealizedProfit: '0',
+        assets: [],
+      }),
+      getPositions: vi.fn().mockResolvedValue([
+        { symbol: 'OUTSIDE30USDT', positionAmt: '-5', entryPrice: '10', markPrice: '9.9', positionSide: 'BOTH' },
+      ]),
+      getMarkPrices: vi.fn().mockResolvedValue([{ symbol: 'SOLUSDT', markPrice: '20', time: Date.now() }]),
+      setLeverage: vi.fn().mockResolvedValue({ leverage: 5 }),
+      submitMarketOrder: vi.fn().mockResolvedValue({
+        orderId: 31,
+        clientOrderId: 'cid',
+        symbol: 'SOLUSDT',
+        status: 'NEW',
+        executedQty: '0',
+        avgPrice: '0',
+      }),
+      getOpenAlgoOrders: vi.fn().mockImplementation(async (symbol?: string) =>
+        symbol === 'OUTSIDE30USDT'
+          ? [{ symbol: 'OUTSIDE30USDT', orderType: 'STOP_MARKET', algoStatus: 'NEW' }]
+          : []
+      ),
+      submitStopMarketOrder: vi.fn().mockImplementation(async (order) => {
+        submittedStops.push({ symbol: order.symbol, stopPrice: order.stopPrice });
+        return { orderId: 32, clientOrderId: 'sl', symbol: order.symbol, status: 'NEW', executedQty: '0' };
+      }),
+    } as unknown as LiveBroker;
+
+    try {
+      const opened = await (
+        worker as unknown as {
+          openTurtlePosition: (
+            c: { symbol: string; side: 'LONG'; score: number; atr14Pct: number; slPct: number; mom15Return: number; volRatio: number; price: number },
+            equity: number,
+            ctx: { availableBalance: number; activeNotionalUsd: number }
+          ) => Promise<{ entryPrice: number; slPrice: number } | null>;
+        }
+      ).openTurtlePosition(
+        { symbol: 'SOLUSDT', side: 'LONG', score: 2.0, atr14Pct: 0.05, slPct: 0.10, mom15Return: 0.15, volRatio: 1.5, price: 20 },
+        100,
+        { availableBalance: 90, activeNotionalUsd: 0 }
+      );
+      expect(opened).not.toBeNull();
+      expect(opened!.entryPrice).toBe(20);
+      expect(opened!.slPrice).toBe(18);
+      expect(submittedStops[0].stopPrice).toBe('18.00');
+
+      // Seed activeTrackedPositions & verify tick%20 includes OUTSIDE30USDT in watched symbols
+      (worker as unknown as { dynamicUniverseScanner: { getUniverse: () => string[]; getState: () => { lastUpdatedAt: string } } }).dynamicUniverseScanner = {
+        getUniverse: () => ['BTCUSDT', 'ETHUSDT'],
+        getState: () => ({ lastUpdatedAt: new Date().toISOString() }),
+      };
+      (worker as unknown as { currentDay: string }).currentDay = new Date().toISOString().slice(0, 10);
+      (worker as unknown as { dayStartEquity: number }).dayStartEquity = 100;
+      (worker as unknown as { lastScanBucket4h: string }).lastScanBucket4h = getCurrent4hBucketUtc();
+      (worker as unknown as { tickCounter: number }).tickCounter = 19;
+      const prefetchSpy = vi.spyOn(worker.candleCache, 'checkBackgroundPrefetch').mockResolvedValue();
+
+      await (worker as unknown as { tick: () => Promise<void> }).tick();
+      expect(prefetchSpy).toHaveBeenCalledTimes(1);
+      expect(prefetchSpy.mock.calls[0][0]).toContain('OUTSIDE30USDT');
+      prefetchSpy.mockRestore();
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

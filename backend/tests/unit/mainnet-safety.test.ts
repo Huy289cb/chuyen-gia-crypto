@@ -24,6 +24,7 @@ describe('mainnet-safety', () => {
 
   it('blocks mainnet trading mutations unless live trading is explicitly acknowledged', () => {
     process.env.BINANCE_BASE_URL = 'https://fapi.binance.com';
+    delete process.env.PORTFOLIO_EXECUTION_OWNER;
     delete process.env.MAINNET_LIVE_TRADING_ENABLED;
     delete process.env.MAINNET_TRADING_ACK;
 
@@ -38,6 +39,7 @@ describe('mainnet-safety', () => {
 
   it('allows mainnet read requests in shadow mode', () => {
     process.env.BINANCE_BASE_URL = 'https://fapi.binance.com';
+    delete process.env.PORTFOLIO_EXECUTION_OWNER;
     expect(() => assertBinanceMutationAllowed('GET', '/fapi/v2/balance')).not.toThrow();
   });
 
@@ -58,6 +60,9 @@ describe('mainnet-safety', () => {
     process.env.BINANCE_LEVERAGE = '20';
     process.env.MAX_TOTAL_EXPOSURE_USD = '2000';
     process.env.RISK_PER_TRADE_PERCENT = '0.5';
+    delete process.env.MAINNET_MAX_LEVERAGE;
+    delete process.env.MAINNET_MAX_TOTAL_EXPOSURE_USD;
+    delete process.env.MAINNET_MAX_RISK_PER_TRADE_PERCENT;
 
     const errors = validateMainnetSafetyRequirements();
     expect(errors.join('\n')).toContain('MAINNET_TRADING_ACK');

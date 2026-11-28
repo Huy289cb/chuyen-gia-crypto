@@ -48,9 +48,9 @@ function makeDailyCandles(
   });
 }
 
-describe('v2.0.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', () => {
-  it('defines calibrated v2.0.0 constants and safety thresholds', () => {
-    expect(OFFICIAL_RELEASE_VERSION).toBe('v2.0.0');
+describe('v2.1.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', () => {
+  it('defines calibrated v2.1.0 constants and safety thresholds', () => {
+    expect(OFFICIAL_RELEASE_VERSION).toBe('v2.1.0');
     expect(PROFIT_LOCK_COOLDOWN_MS).toBe(24 * 3_600_000);
     expect(FALLING_KNIFE_24H_FLOOR_PCT).toBe(-0.15);
     expect(BTC_MACRO_BEAR_GATE_PCT).toBe(-0.10);
@@ -363,18 +363,19 @@ describe('v2.0.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', ()
     const opened = await (
       worker as unknown as {
         openTurtlePosition: (
-          cand: { symbol: string; side: 'LONG' | 'SHORT'; score: number; atr14Pct: number; slPct: number; mom20Return: number; volRatio: number; price: number },
+          cand: { symbol: string; side: 'LONG' | 'SHORT'; score: number; atr14Pct: number; slPct: number; mom15Return: number; volRatio: number; price: number },
           equity: number,
           ctx: { availableBalance: number; activeNotionalUsd: number }
         ) => Promise<{ symbol: string; side: 'LONG' | 'SHORT'; qty: number; entryPrice: number; slPrice: number } | null>;
       }
     ).openTurtlePosition(
-      { symbol: 'NEARUSDT', side: 'LONG', score: 2.0, atr14Pct: 0.05, slPct: 0.10, mom20Return: 0.15, volRatio: 1.5, price: 5.0 },
+      { symbol: 'NEARUSDT', side: 'LONG', score: 2.0, atr14Pct: 0.05, slPct: 0.10, mom15Return: 0.15, volRatio: 1.5, price: 5.0 },
       100,
       { availableBalance: 90, activeNotionalUsd: 0 }
     );
 
-    expect(opened).toMatchObject({ symbol: 'NEARUSDT', side: 'LONG', qty: 6, entryPrice: 5.0 });
+    // v2.1.0 Risk 3.5% on $100 with SL 10% -> $35 notional / $5 = 7 qty
+    expect(opened).toMatchObject({ symbol: 'NEARUSDT', side: 'LONG', qty: 7, entryPrice: 5.0 });
     expect(mockBroker.setLeverage).toHaveBeenCalledWith('NEARUSDT', 5);
 
     const summary = await (
@@ -422,7 +423,7 @@ describe('v2.0.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', ()
     };
     (worker as unknown as { broker: LiveBroker }).broker = mockBroker as LiveBroker;
 
-    const cand = { symbol: 'SOLUSDT', side: 'LONG' as const, score: 2.0, atr14Pct: 0.05, slPct: 0.10, mom20Return: 0.15, volRatio: 1.5, price: 100 };
+    const cand = { symbol: 'SOLUSDT', side: 'LONG' as const, score: 2.0, atr14Pct: 0.05, slPct: 0.10, mom15Return: 0.15, volRatio: 1.5, price: 100 };
 
     // Insufficient availableBalance -> blocked before order submission
     const lowMargin = await (
@@ -433,17 +434,17 @@ describe('v2.0.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', ()
     expect(lowMargin).toBeNull();
     expect(mockBroker.submitMarketOrder).not.toHaveBeenCalled();
 
-    // Exposure saturated -> blocked (< minNotional headroom)
+    // Exposure saturated (>= 1.20x cap = $120, headroom $3 < $5 minNotional) -> blocked
     const overExposed = await (
       worker as unknown as {
         openTurtlePosition: (c: typeof cand, e: number, ctx: { availableBalance: number; activeNotionalUsd: number }) => Promise<unknown>;
       }
-    ).openTurtlePosition(cand, 100, { availableBalance: 90.0, activeNotionalUsd: 97.0 });
+    ).openTurtlePosition(cand, 100, { availableBalance: 90.0, activeNotionalUsd: 117.0 });
     expect(overExposed).toBeNull();
     expect(mockBroker.submitMarketOrder).not.toHaveBeenCalled();
   });
 
-  it('runTurtleCycle enters qualified Donchian20 + EMA20>EMA50 + Vol>=1.25x Long breakout and Circuit Breaker flattens non-locked positions', async () => {
+  it('runTurtleCycle enters qualified Donchian15 + EMA20>EMA50 + Vol>=1.25x Long breakout and Circuit Breaker flattens non-locked positions', async () => {
     const os = await import('node:os');
     const fs = await import('node:fs');
     const path = await import('node:path');
@@ -459,9 +460,9 @@ describe('v2.0.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', ()
 
     const DAY = 86_400_000;
     const todayMidnight = Math.floor(Date.now() / DAY) * DAY;
-    // 100 daily bars rising smoothly with volume 10M/d and today breaking out > hi20
+    // 100 daily bars rising smoothly with volume 10M/d and today breaking out > hi15
     const nearBars = Array.from({ length: 100 }, (_, i) => {
-      const px = i < 99 ? 4.0 + i * 0.008 : 5.0; // prev 20d hi ~4.79, today breaks out to 5.0
+      const px = i < 99 ? 4.0 + i * 0.008 : 5.0; // prev 15d hi ~4.79, today breaks out to 5.0
       return [todayMidnight - (99 - i) * DAY, String(px), String(px * 1.01), String(px * 0.99), String(px), '1000', 0, '10000000'];
     });
     worker.candleCache.setCandles('NEARUSDT', nearBars as unknown as Array<[number, string, string, string, string]>);

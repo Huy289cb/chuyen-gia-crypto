@@ -6,7 +6,7 @@ import type { HybridLiveState } from './hybrid-worker';
 import { handleHybridAgyCommand } from '../services/telegram/agy-chat.service';
 import { downloadTelegramPhoto } from '../services/telegram/telegram-client';
 
-export const OFFICIAL_RELEASE_VERSION = 'v2.0.0';
+export const OFFICIAL_RELEASE_VERSION = 'v2.1.0';
 
 const agent = new https.Agent({ family: 4, keepAlive: true });
 
@@ -147,7 +147,7 @@ export function formatHybridRebalanceNotice(input: {
   scanBucket?: string;
   regimeLabel?: string;
 }): string {
-  const lines = [`🔄 QUÉT BREAKOUT @4H — TURTLE20 DUAL L/S (${OFFICIAL_RELEASE_VERSION})`];
+  const lines = [`🔄 QUÉT BREAKOUT @4H — TURTLE15 DUAL L/S (${OFFICIAL_RELEASE_VERSION})`];
   if (input.regimeLabel) {
     lines.push(`• Chế độ BTC: ${input.regimeLabel}`);
   }
@@ -278,7 +278,7 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         : '✅ Đang giám sát (nhịp 3s, quét @4h)';
 
       const lines = [
-        `🟢 WORKER TURTLE DUAL L/S ${OFFICIAL_RELEASE_VERSION} (O2+O3_R3.0%)`,
+        `🟢 WORKER TURTLE DUAL L/S ${OFFICIAL_RELEASE_VERSION} (O2+O3_R3.5%)`,
         `• Trạng thái: ${statusText}`,
         `• Vốn sàn (Equity): ${usd(state.accountEquity)}`,
         `• Khả dụng (Available): ${usd(state.availableBalance)}`,
@@ -327,7 +327,7 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         }
       }
       lines.push('');
-      lines.push(`• Bộ lọc: Donchian 20d + EMA20/EMA50 đồng pha + Vol >= 1.25x @4h`);
+      lines.push(`• Bộ lọc: Donchian 15d + EMA20/EMA50 đồng pha + Vol >= 1.25x @4h`);
       lines.push(`• Cửa chặn BTC: Long freeze <= -4.0% · Short freeze >= +4.0% (24h)`);
       lines.push(`• Trần rủi ro: ${usd(dailyLimit)}/ngày (giữ nguyên lệnh đã khóa lãi >= +1%)`);
       return lines.join('\n');
@@ -414,17 +414,17 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
     case 'laikep': {
       const dc = state.dynamicCompounding;
       if (!dc) {
-        return `📈 LÃI KÉP ĐỘNG — RISK PARITY ${OFFICIAL_RELEASE_VERSION}:\n• Risk 3.0% Long (3 slot) / 2.5% Short (2 slot), trần tổng 1.05x.`;
+        return `📈 LÃI KÉP ĐỘNG — RISK PARITY ${OFFICIAL_RELEASE_VERSION}:\n• Risk 3.5% Long (3 slot) / 3.0% Short (2 slot), trần slot 45%, tổng 1.20x.`;
       }
       return [
         `📈 LÃI KÉP ĐỘNG — DYNAMIC COMPOUNDING ${OFFICIAL_RELEASE_VERSION}`,
         `• Vốn tài khoản hiện hành: ${usd(state.accountEquity)}`,
         `• Phân bổ Momentum / Slot cap: ${usd(dc.momentumAllocUsd)} (${(dc.targetMomentumPct * 100).toFixed(0)}% vốn max/lệnh)`,
-        `• Risk Parity: 3.0% Equity/Long (tối đa 3 lệnh) · 2.5% Equity/Short (tối đa 2 lệnh)`,
+        `• Risk Parity: 3.5% Equity/Long (tối đa 3 lệnh) · 3.0% Equity/Short (tối đa 2 lệnh)`,
         `• Phân bổ BTC Grid (dự phòng): ${usd(dc.btcGridTicketUsd)} (${(dc.targetGridTicketPct * 100).toFixed(0)}% vốn · tắt dưới minNotional)`,
         `• Trần rủi ro ngày: ${usd(dc.dailyLossLimitUsd)} (12% day-start equity, sàn 12.0u)`,
         ...(regimeLine ? [`• Chế độ hiện hành: ${regimeLine}`] : []),
-        '• Trần đòn bẩy tổng 1.05x, tự động cắt giảm size theo biến động ATR.',
+        '• Trần đòn bẩy tổng 1.20x (slot cap 45%), tự động cắt giảm size theo biến động ATR.',
       ].join('\n');
     }
 
@@ -441,7 +441,7 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         `• Bước lưới co giãn: ${(vg.gridStepPct * 100).toFixed(2)}% mỗi tầng`,
         `• Chốt lời kỳ vọng: +${(vg.gridTpPct * 100).toFixed(2)}%`,
         `• Cửa chặn sập (Crash Gate): -${(vg.crashGatePct * 100).toFixed(2)}%`,
-        `• Các tầng đang giữ: ${state.btcGridLevels?.length || 0}/3 tầng (BTC Grid tắt mặc định trên v2.0.0 để tập trung 100% vốn cho Turtle Dual L/S)`,
+        `• Các tầng đang giữ: ${state.btcGridLevels?.length || 0}/3 tầng (BTC Grid tắt mặc định trên ${OFFICIAL_RELEASE_VERSION} để tập trung 100% vốn cho Turtle Dual L/S)`,
       ].join('\n');
     }
 

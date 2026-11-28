@@ -1,3 +1,22 @@
+<!-- official-production-release-v2-1-0-20261128 -->
+# Hiện hành 28/11 08:30 — Triển khai Phiên bản Chính thức v2.1.0: Turtle15 Dual L/S (`O2+O3_R3.5% @4h`) & Hardening Kiểm toán
+
+1. **Nâng Cấp Chiến Lược Lên `v2.1.0` (`src/portfolio/turtle-dual-strategy.ts` & `hybrid-worker.ts`)**:
+   - **Donchian 15 ngày & Risk Parity Mở Rộng**:
+     * Rút ngắn kênh breakout từ `20d` ➔ **`15d`** (`DONCHIAN_LOOKBACK_DAYS = 15`), giữ độc lập `AvgVol20 >= 1.25x` (`O2`) và `EMA20/EMA50` đồng pha (`O3`) tại khung `@4h UTC`.
+     * Nâng Risk Parity lên **`3.5%` Long (tối đa `3` slot) / `3.0%` Short (tối đa `2` slot)**, trần slot **`45%`**, tổng giải ngân tối đa **`1.20x` Equity**.
+   - **Hardening Từ Kiểm Toán Độc Lập (`28/11`)**:
+     * `fetchBtcDualSignal`: dùng `Promise.allSettled` (`8s` timeout) để không đánh rơi tín hiệu `klines` BTC khi `ticker/24hr` timeout.
+     * `openTurtlePosition`: kiểm tra `avgPrice > 0` trước khi gán `fillPrice` (tránh chuỗi `"0"` gây `SL = 0`).
+     * `getWatchedSymbols`: tự động kèm các vị thế đang mở vào `CandleRamCache` ngay cả khi rớt khỏi Top 30; giãn nhịp `loadExchangeFilters` sang `(tickCounter + 150) % 1200 === 0`.
+     * `.env`: khóa `PORTFOLIO_EXECUTION_OWNER=PHASE2_HYBRID_MOM50_BTCGRID45_SL12_V1`, đặt `BINANCE_LEVERAGE=5` & `MAINNET_MAX_LEVERAGE=5`.
+
+2. **Kiểm Chứng Định Lượng (`scripts/verify-v21-candb-audit.py` — tự đóng gói, không phụ thuộc `/tmp`)**:
+   - 1D: `OOS 2024–2026` `+104.5u` (`PF 1.39`, `NoTop3 +5.5u`), `1,500d` Comp từ `$92.37` đạt `$459.7` (`NB+2x $316.6`, `MDD 47.4%`, `500x MC 100%` dương Med `$443.3` / `P95 MDD 59.4%`), `2,430d` Comp `$9,563.8`.
+   - 1H `@4h`: `73d` hiệu dụng `+21.6u` (`wickTrail +25.9u`), `315d` 10-coin OOS khi bật **O2 rolling 24h thật** đạt `+18.7u` (`+27.9u` với wick Chandelier, `+2xFric +17.7u`), `27/27` neighbor plateau dương.
+   - Tài liệu phát hành: `docs/official-production-release-v2.1.0.md`.
+<!-- /official-production-release-v2-1-0-20261128 -->
+
 <!-- official-production-release-v2-0-0-20261127 -->
 # Hiện hành 27/11 16:35 — Triển khai Phiên bản Chính thức v2.0.0: Turtle20 Dual L/S (`O2+O3_R3.0% @4h`)
 

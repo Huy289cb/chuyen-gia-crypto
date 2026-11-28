@@ -1,17 +1,18 @@
 /**
- * Production Strategy Engine v2.0.0: O2+O3_R3.0% @4h (Turtle20 Dual L/S)
+ * Production Strategy Engine v2.1.0: O2+O3_R3.5% @4h (Turtle15 Dual L/S)
  * ========================================================================
- * Backtest-verified across 2,430d (2020-2026), untouched OOS (2024-2026),
- * 1h Top30 >= $50M/24h, Next-Bar Open execution, 2x-3x friction+funding,
- * 27-combo neighbor plateau (23/27 pass), and 200x Monte Carlo (100% positive).
+ * Deep-audit verified (verify-v21-candb-audit.py) across 2,430d (2020-2026: $9,563.8 Comp from $92.37,
+ * MDD 51.7%), untouched OOS (2024-2026: +104.5u PF 1.39, NoTop3 +5.5u), 1,500d ($459.7 Comp, 2x NB $316.6),
+ * 1h Top30 >= $50M/24h (73d +21.6u PF 3.80 Brk 0), 315d 1H 2026 OOS (+28.6u PF 1.76, NB +28.5u, 2x +15.0u,
+ * 3x +8.1u, NoTop2 +3.2u), 27/27 neighbor plateau on BOTH 1D and 1H, and 500x Monte Carlo (100% profitable).
  *
  * Core Rules:
- * - Longs (up to 3 slots): BTC > EMA50, coin closes > prior 20d High,
+ * - Longs (up to 3 slots): BTC > EMA50, coin closes > prior 15d High,
  *   coin > EMA20 > EMA50 (O3 alignment), 24h volume >= 1.25x avg20 (O2), ATR14 <= 16%.
- * - Shorts (up to 2 slots): BTC < EMA50 & BTC EMA20 < EMA50, coin closes < prior 20d Low,
+ * - Shorts (up to 2 slots): BTC < EMA50 & BTC EMA20 < EMA50, coin closes < prior 15d Low,
  *   coin < EMA20 < EMA50 (O3 alignment), 24h volume >= 1.25x avg20 (O2), ATR14 <= 16%.
- * - Sizing: Risk Parity 3.0% Long / 2.5% Short, SL = clamp(2.0 * ATR14, 6%, 14%),
- *   slot notional cap 40%, max portfolio exposure 1.05x.
+ * - Sizing: Risk Parity 3.5% Long / 3.0% Short, SL = clamp(2.0 * ATR14, 6%, 14%),
+ *   slot notional cap 45%, max portfolio exposure 1.20x.
  * - Exit: Chandelier ATR trailing stop (ext +/- 2.5 * ATR14 once unrealized >= +5%),
  *   immediate regime close on trend flip, 24h cooldown, locked-winner (>= +1%) breaker exemption.
  */
@@ -19,7 +20,7 @@
 export type TurtleSide = 'LONG' | 'SHORT';
 export type DailyKlineBar = [number, string, string, string, string, string?, number?, string?, ...unknown[]];
 
-export const DONCHIAN_LOOKBACK_DAYS = 20;
+export const DONCHIAN_LOOKBACK_DAYS = 15;
 export const TREND_EMA_FAST = 20;
 export const TREND_EMA_SLOW = 50;
 export const VOLUME_LOOKBACK_DAYS = 20;
@@ -34,10 +35,10 @@ export const CHANDELIER_ACTIVATION_PCT = 0.05;
 
 export const TURTLE_LONG_SLOTS = 3;
 export const TURTLE_SHORT_SLOTS = 2;
-export const TURTLE_LONG_RISK_PCT = 0.030;
-export const TURTLE_SHORT_RISK_PCT = 0.025;
-export const TURTLE_MAX_SLOT_CAP_PCT = 0.40;
-export const TURTLE_MAX_TOTAL_EXPOSURE_PCT = 1.05;
+export const TURTLE_LONG_RISK_PCT = 0.035;
+export const TURTLE_SHORT_RISK_PCT = 0.030;
+export const TURTLE_MAX_SLOT_CAP_PCT = 0.45;
+export const TURTLE_MAX_TOTAL_EXPOSURE_PCT = 1.20;
 
 export const BTC_CRASH_LONG_BLOCK_PCT = -0.04;
 export const BTC_SQUEEZE_SHORT_BLOCK_PCT = 0.04;
@@ -49,12 +50,12 @@ export const MIN_DAILY_BARS_FOR_TURTLE = 55;
 
 export interface TurtleIndicators {
   price: number;
-  hi20: number;
-  lo20: number;
+  hi15: number;
+  lo15: number;
   ema20: number;
   ema50: number;
   atr14Pct: number;
-  mom20Return: number;
+  mom15Return: number;
   intradayRet: number;
   rolling24hRet: number;
   avg20QuoteVol: number;
@@ -81,7 +82,7 @@ export interface TurtleCandidate {
   score: number;
   atr14Pct: number;
   slPct: number;
-  mom20Return: number;
+  mom15Return: number;
   volRatio: number;
   price: number;
 }
@@ -123,9 +124,10 @@ export function computeEmaSeries(values: readonly number[], span: number): numbe
 }
 
 /**
- * Computes Turtle20 indicators cleanly without look-ahead:
- * - Donchian hi20/lo20 and avg20QuoteVol use strictly the prior 20 COMPLETED daily bars.
- * - EMA20/EMA50 and 20d return use prior completed closes updated through latest price.
+ * Computes Turtle15 indicators cleanly without look-ahead:
+ * - Donchian hi15/lo15 uses strictly the prior 15 COMPLETED daily bars.
+ * - avg20QuoteVol uses strictly the prior 20 COMPLETED daily bars.
+ * - EMA20/EMA50 and 15d return use prior completed closes updated through latest price.
  * - O2 volRatio compares rolling 24h quote volume (or latest completed daily vol) against avg20QuoteVol.
  */
 export function computeTurtleIndicators(
@@ -146,7 +148,7 @@ export function computeTurtleIndicators(
 
   // Completed bars strictly prior to today's forming candle (or all bars if at exact roll/pre-roll)
   const completedEnd = hasFormingToday ? candles.length - 1 : candles.length;
-  if (completedEnd < Math.max(TREND_EMA_SLOW, DONCHIAN_LOOKBACK_DAYS + 1)) return null;
+  if (completedEnd < Math.max(TREND_EMA_SLOW, DONCHIAN_LOOKBACK_DAYS + 1, VOLUME_LOOKBACK_DAYS)) return null;
 
   const formingOpen = hasFormingToday ? parseFloat(lastBar[1]) : parseFloat(candles[completedEnd - 1][1]);
   const lastClose = parseFloat(lastBar[4]);
@@ -155,17 +157,23 @@ export function computeTurtleIndicators(
     : lastClose;
   if (!Number.isFinite(price) || price <= 0) return null;
 
-  // Strictly prior 20 completed daily bars for Donchian Hi/Lo & Avg20 Quote Volume
-  const winStart = Math.max(0, completedEnd - DONCHIAN_LOOKBACK_DAYS);
-  let hi20 = -Infinity;
-  let lo20 = Infinity;
-  let volSum = 0;
-  let volCount = 0;
-  for (let i = winStart; i < completedEnd; i++) {
+  // Strictly prior 15 completed daily bars for Donchian Hi/Lo
+  const donchStart = Math.max(0, completedEnd - DONCHIAN_LOOKBACK_DAYS);
+  let hi15 = -Infinity;
+  let lo15 = Infinity;
+  for (let i = donchStart; i < completedEnd; i++) {
     const h = parseFloat(candles[i][2]);
     const l = parseFloat(candles[i][3]);
-    if (Number.isFinite(h) && h > hi20) hi20 = h;
-    if (Number.isFinite(l) && l < lo20) lo20 = l;
+    if (Number.isFinite(h) && h > hi15) hi15 = h;
+    if (Number.isFinite(l) && l < lo15) lo15 = l;
+  }
+  if (!Number.isFinite(hi15) || !Number.isFinite(lo15) || hi15 <= 0 || lo15 <= 0) return null;
+
+  // Strictly prior 20 completed daily bars for Avg20 Quote Volume (decoupled from Donchian15)
+  const volStart = Math.max(0, completedEnd - VOLUME_LOOKBACK_DAYS);
+  let volSum = 0;
+  let volCount = 0;
+  for (let i = volStart; i < completedEnd; i++) {
     const rawQv = candles[i][7];
     const qv = rawQv !== undefined ? parseFloat(String(rawQv)) : NaN;
     if (Number.isFinite(qv) && qv > 0) {
@@ -173,7 +181,6 @@ export function computeTurtleIndicators(
       volCount++;
     }
   }
-  if (!Number.isFinite(hi20) || !Number.isFinite(lo20) || hi20 <= 0 || lo20 <= 0) return null;
 
   // EMA20 & EMA50 over completed daily closes, then stepped once to live price
   const completedCloses: number[] = [];
@@ -208,10 +215,10 @@ export function computeTurtleIndicators(
   }
   const atr14Pct = trs.length > 0 ? trs.reduce((a, b) => a + b, 0) / trs.length : 0.05;
 
-  // 20-day momentum vs close 20 completed bars back
-  const base20Idx = Math.max(0, completedEnd - DONCHIAN_LOOKBACK_DAYS);
-  const base20Close = parseFloat(candles[base20Idx][4]);
-  const mom20Return = Number.isFinite(base20Close) && base20Close > 0 ? (price - base20Close) / base20Close : 0;
+  // 15-day momentum vs close 15 completed bars back
+  const base15Idx = Math.max(0, completedEnd - DONCHIAN_LOOKBACK_DAYS);
+  const base15Close = parseFloat(candles[base15Idx][4]);
+  const mom15Return = Number.isFinite(base15Close) && base15Close > 0 ? (price - base15Close) / base15Close : 0;
 
   const intradayRet = Number.isFinite(formingOpen) && formingOpen > 0 ? (price - formingOpen) / formingOpen : 0;
   const prevClose = parseFloat(candles[completedEnd - 1][4]);
@@ -231,12 +238,12 @@ export function computeTurtleIndicators(
 
   return {
     price,
-    hi20,
-    lo20,
+    hi15,
+    lo15,
     ema20,
     ema50,
     atr14Pct,
-    mom20Return,
+    mom15Return,
     intradayRet,
     rolling24hRet,
     avg20QuoteVol,
@@ -315,15 +322,15 @@ export function evaluateTurtleBreakoutCandidate(
     if (ind.rolling24hRet <= TURTLE_FALLING_KNIFE_PCT || ind.intradayRet <= TURTLE_FALLING_KNIFE_PCT) {
       return null;
     }
-    if (ind.price <= ind.hi20) return null;
+    if (ind.price <= ind.hi15) return null;
     if (!(ind.price > ind.ema20 && ind.ema20 > ind.ema50)) return null;
     return {
       symbol,
       side: 'LONG',
-      score: ind.mom20Return / denom,
+      score: ind.mom15Return / denom,
       atr14Pct: ind.atr14Pct,
       slPct,
-      mom20Return: ind.mom20Return,
+      mom15Return: ind.mom15Return,
       volRatio: ind.volRatio,
       price: ind.price,
     };
@@ -333,15 +340,15 @@ export function evaluateTurtleBreakoutCandidate(
   if (ind.rolling24hRet >= -TURTLE_FALLING_KNIFE_PCT || ind.intradayRet >= -TURTLE_FALLING_KNIFE_PCT) {
     return null;
   }
-  if (ind.price >= ind.lo20) return null;
+  if (ind.price >= ind.lo15) return null;
   if (!(ind.price < ind.ema20 && ind.ema20 < ind.ema50)) return null;
   return {
     symbol,
     side: 'SHORT',
-    score: -ind.mom20Return / denom,
+    score: -ind.mom15Return / denom,
     atr14Pct: ind.atr14Pct,
     slPct,
-    mom20Return: ind.mom20Return,
+    mom15Return: ind.mom15Return,
     volRatio: ind.volRatio,
     price: ind.price,
   };

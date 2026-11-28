@@ -37,6 +37,7 @@ import {
   TURTLE_COOLDOWN_MS,
   TURTLE_FALLING_KNIFE_PCT,
   TURTLE_MAX_SLOT_CAP_PCT,
+  TURTLE_MAX_TOTAL_EXPOSURE_PCT,
   ceilPriceToTickSize,
   computeChandelierStop,
   computeEmaSeries,
@@ -260,7 +261,7 @@ export function computeRatchetTarget(
   };
 }
 
-/** Legacy export preserved for diagnostic test parity (disabled in v2.0.0 live execution). */
+/** Legacy export preserved for diagnostic test parity (disabled in v2.1.0 live execution). */
 export function shouldPruneStagnantLoser(
   entryTimeMs: number,
   nowMs: number,
@@ -317,7 +318,7 @@ export function computeSymbolAtr14Pct(candles: DailyKlineBar[]): number {
 }
 
 /**
- * RAM Cache for daily kline bars (`limit=100` for EMA50 + Donchian20 + AvgVol20).
+ * RAM Cache for daily kline bars (`limit=100` for EMA50 + Donchian15 + AvgVol20).
  */
 export class CandleRamCache {
   private cache = new Map<string, { fetchedAt: number; candles: DailyKlineBar[] }>();
@@ -406,7 +407,7 @@ export class CandleRamCache {
 export async function fetchCandles1d(symbol: string, limit = DAILY_KLINE_FETCH_LIMIT): Promise<DailyKlineBar[] | null> {
   try {
     const res = await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=1d&limit=${limit}`, {
-      signal: AbortSignal.timeout(6_000),
+      signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) {
       console.warn(`[HybridLiveWorker] fetchCandles1d ${symbol} failed: HTTP ${res.status}`);
@@ -436,7 +437,7 @@ export interface MomentumRegimeDecision {
   allocPct: number;
 }
 
-/** Legacy compatibility resolver (used by prior diagnostics); live v2.0.0 uses resolveTurtleDualRegime. */
+/** Legacy compatibility resolver (used by prior diagnostics); live v2.1.0 uses resolveTurtleDualRegime. */
 export function resolveMomentumRegime(
   btc1dReturn: number,
   btc14dReturn: number | null,
@@ -521,7 +522,7 @@ function evaluateMomentumCandidate(
   return { symbol: sym, score: rawRet, rawReturn: rawRet, atr14Pct };
 }
 
-/** Legacy 14d momentum ranker retained for existing test compatibility; live v2.0.0 uses scanTurtleBreakoutCandidates. */
+/** Legacy 14d momentum ranker retained for existing test compatibility; live v2.1.0 uses scanTurtleBreakoutCandidates. */
 export async function computeMomentumUniverse(
   candleCache?: CandleRamCache,
   universeSymbols?: readonly string[],
@@ -602,22 +603,22 @@ export async function selectTopMomentumSymbols(
 /** Fetches 100 daily BTC candles + 24h ticker to compute true EMA20/EMA50 and Dual L/S regime signals. */
 export async function fetchBtcDualSignal(volGridController: VolatilityGridController): Promise<BtcDualSignal> {
   try {
-    const [klinesRes, tickerRes] = await Promise.all([
+    const [klinesSettled, tickerSettled] = await Promise.allSettled([
       fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1d&limit=${DAILY_KLINE_FETCH_LIMIT}`, {
-        signal: AbortSignal.timeout(6_000),
+        signal: AbortSignal.timeout(8_000),
       }),
       fetch('https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=BTCUSDT', {
-        signal: AbortSignal.timeout(6_000),
+        signal: AbortSignal.timeout(8_000),
       }),
     ]);
-    if (!klinesRes.ok) {
+    if (klinesSettled.status !== 'fulfilled' || !klinesSettled.value.ok) {
       return {
         btcPrice: 0, btcEma20: 0, btcEma50: 0, ema10: 0,
         oneDayReturn: 0, squeezeReturn: 0, btc14dReturn: null, crashGateTripped: false, signalAvailable: false,
         volParams: volGridController.getLastParams(),
       };
     }
-    const data = (await klinesRes.json()) as DailyKlineBar[];
+    const data = (await klinesSettled.value.json()) as DailyKlineBar[];
     if (!Array.isArray(data) || data.length < 52) {
       return {
         btcPrice: 0, btcEma20: 0, btcEma50: 0, ema10: 0,
@@ -633,9 +634,9 @@ export async function fetchBtcDualSignal(volGridController: VolatilityGridContro
     const todayReturn = todayOpen > 0 ? (btcPrice - todayOpen) / todayOpen : 0;
 
     let rolling24hReturn = todayReturn;
-    if (tickerRes.ok) {
+    if (tickerSettled.status === 'fulfilled' && tickerSettled.value.ok) {
       try {
-        const tickerData = (await tickerRes.json()) as { priceChangePercent?: string };
+        const tickerData = (await tickerSettled.value.json()) as { priceChangePercent?: string };
         if (tickerData?.priceChangePercent) {
           const parsed = parseFloat(tickerData.priceChangePercent) / 100;
           if (Number.isFinite(parsed)) rolling24hReturn = parsed;
@@ -773,8 +774,17 @@ export class HybridLiveWorker {
     return false;
   }
 
+  private getWatchedSymbols(universe: readonly string[]): string[] {
+    const heldSource =
+      this.tickCounter === 0 && this.activeTrackedPositions.size === 0
+        ? Object.keys(this.lastState?.positions ?? {})
+        : Array.from(this.activeTrackedPositions.keys());
+    const extra = heldSource.filter((s) => s !== 'BTCUSDT' && /^[A-Z0-9_]{2,40}$/.test(s));
+    return extra.length > 0 ? Array.from(new Set([...universe, ...extra])) : [...universe];
+  }
+
   public async start(): Promise<void> {
-    console.log(`[HybridLiveWorker] Starting Turtle20 Dual L/S ${OFFICIAL_RELEASE_VERSION} O2+O3_R3.0% @4h (${HYBRID_POLICY_ID})...`);
+    console.log(`[HybridLiveWorker] Starting Turtle15 Dual L/S ${OFFICIAL_RELEASE_VERSION} O2+O3_R3.5% @4h (${HYBRID_POLICY_ID})...`);
     await fs.mkdir(this.stateDir, { recursive: true });
 
     this.running = true;
@@ -786,10 +796,11 @@ export class HybridLiveWorker {
 
     await this.dynamicUniverseScanner.refreshUniverse(true);
     const activeUniverse = this.dynamicUniverseScanner.getUniverse();
+    const initialWatched = this.getWatchedSymbols(activeUniverse);
     console.log(`[HybridLiveWorker] Active dynamic universe loaded: ${activeUniverse.length} symbols.`);
 
-    console.log(`[HybridLiveWorker] Warming up 100d candle RAM cache for BTCUSDT + ${activeUniverse.length} universe symbols...`);
-    await this.candleCache.prefetchAll(activeUniverse);
+    console.log(`[HybridLiveWorker] Warming up 100d candle RAM cache for BTCUSDT + ${initialWatched.length} watched symbols...`);
+    await this.candleCache.prefetchAll(initialWatched);
 
     await this.cashFlowManager.load();
     await this.reconcileState();
@@ -1391,7 +1402,7 @@ export class HybridLiveWorker {
       const mark = parseFloat(markPrices[0]?.markPrice || '0');
       if (mark <= 0) return null;
 
-      const maxEffectiveUsd = getEffectiveMaxExposureUsd(accountEquity * 1.05);
+      const maxEffectiveUsd = getEffectiveMaxExposureUsd(accountEquity * TURTLE_MAX_TOTAL_EXPOSURE_PCT);
       const { allocUsd, skipReason } = computeRiskParityOrderUsd({
         accountEquity,
         side: candidate.side,
@@ -1429,11 +1440,12 @@ export class HybridLiveWorker {
         symbol: sym,
         side: candidate.side === 'LONG' ? 'BUY' : 'SELL',
         quantity: qtyStr,
-        clientOrderId: `t20_${candidate.side.toLowerCase()}_${sym.toLowerCase()}_${Date.now()}`.slice(0, 36),
+        clientOrderId: `t15_${candidate.side.toLowerCase()}_${sym.toLowerCase()}_${Date.now()}`.slice(0, 36),
         positionSide: 'BOTH',
       });
 
-      const fillPrice = parseFloat(order.avgPrice || mark.toString());
+      const parsedAvg = parseFloat(order.avgPrice ?? '');
+      const fillPrice = Number.isFinite(parsedAvg) && parsedAvg > 0 ? parsedAvg : mark;
       const signedQty = candidate.side === 'LONG' ? absQty : -absQty;
       const slPrice =
         candidate.side === 'LONG'
@@ -1488,9 +1500,9 @@ export class HybridLiveWorker {
   }
 
   /**
-   * Executes Turtle20 Dual L/S O2+O3_R3.0% cycle:
+   * Executes Turtle15 Dual L/S O2+O3_R3.5% cycle:
    * 1) Always checks BTC EMA20/EMA50 regime alignment and closes any opposing open positions.
-   * 2) When allowEntries=true (@4h cadence), scans Top30 >= $50M universe for Donchian20 + EMA20/50 + Vol>=1.25x breakouts.
+   * 2) When allowEntries=true (@4h cadence), scans Top30 >= $50M universe for Donchian15 + EMA20/50 + Vol>=1.25x breakouts.
    */
   public async runTurtleCycle(allowEntries: boolean): Promise<boolean> {
     if (this.turtleCycleInProgress) return false;
@@ -1566,7 +1578,7 @@ export class HybridLiveWorker {
           .getUniverse()
           .filter((s) => s !== 'BTCUSDT' && /^[A-Z0-9_]{2,40}$/.test(s));
         if (this.candleCache.getLastPrefetchAt() > 0 && Date.now() - this.candleCache.getLastPrefetchAt() > 20_000) {
-          await this.candleCache.prefetchAll(universe);
+          await this.candleCache.prefetchAll(this.getWatchedSymbols(universe));
         }
         const activeSyms = new Set(survivingNonGrid.map((p) => p.symbol));
         const excludeSet = new Set<string>(activeSyms);
@@ -2100,18 +2112,19 @@ export class HybridLiveWorker {
     }
 
     const activeUniverse = this.dynamicUniverseScanner.getUniverse();
+    const watchedSymbols = this.getWatchedSymbols(activeUniverse);
     const volParams = this.volatilityGridController.getLastParams();
     const compoundingSnapshot = this.compoundingManager.getAllocationSnapshot(accountEquity, this.dayStartEquity);
 
     if (this.tickCounter % 20 === 0) {
-      await this.candleCache.checkBackgroundPrefetch(activeUniverse);
+      await this.candleCache.checkBackgroundPrefetch(watchedSymbols);
     }
 
-    if (this.tickCounter % 1200 === 0) {
+    if ((this.tickCounter + 150) % 1200 === 0) {
       await this.loadExchangeFilters();
       const refreshRes = await this.dynamicUniverseScanner.refreshUniverse(false);
       if (refreshRes.refreshed) {
-        await this.candleCache.prefetchAll(refreshRes.symbols);
+        await this.candleCache.prefetchAll(this.getWatchedSymbols(refreshRes.symbols));
       }
     }
 

@@ -1,8 +1,8 @@
-> **Phiên bản Chính thức Hiện hành — `v2.0.0` (`27/11/2026`):** Hệ thống giao dịch live Binance Futures đã nâng cấp toàn diện sang kiến trúc **Turtle20 Dual L/S (`O2+O3_R3.0% @4h`)**. Xem đầy đủ chi tiết phát hành tại [Official Production Release v2.0.0](./docs/official-production-release-v2.0.0.md), quy tắc vận hành [AGENTS.md](./AGENTS.md) và nhật ký live [Live Performance Tracking](./docs/live-2week-performance-tracking.md).
+> **Phiên bản Chính thức Hiện hành — `v2.1.0` (`28/11/2026`):** Hệ thống giao dịch live Binance Futures đã nâng cấp lên kiến trúc **Turtle15 Dual L/S (`O2+O3_R3.5% @4h`)** kèm bản vá hardening kiểm toán độc lập. Xem đầy đủ chi tiết phát hành tại [Official Production Release v2.1.0](./docs/official-production-release-v2.1.0.md), quy tắc vận hành [AGENTS.md](./AGENTS.md) và nhật ký live [Live Performance Tracking](./docs/live-2week-performance-tracking.md).
 
-# Crypto Trend Analyzer & Turtle20 Dual L/S (`v2.0.0`)
+# Crypto Trend Analyzer & Turtle15 Dual L/S (`v2.1.0`)
 
-## Chiến lược Live Production v2.0.0 (`O2+O3_R3.0% @4h`)
+## Chiến lược Live Production v2.1.0 (`O2+O3_R3.5% @4h`)
 
 Vận hành tự động trên **Binance Futures Mainnet** qua 3 tiến trình PM2 (`crypto-hybrid-live`, `crypto-telegram-bot`, `crypto-api` cấu hình tại [`backend/ecosystem.config.cjs`](./backend/ecosystem.config.cjs)):
 
@@ -12,16 +12,16 @@ Vận hành tự động trên **Binance Futures Mainnet** qua 3 tiến trình P
   * **Neutral Cash / API Fail-Safe**: `0` Long / `0` Short, đứng ngoài tiền mặt bảo toàn vốn.
 * **Bộ lọc Breakout `O2+O3` khung `@4h UTC` (`00/04/08/12/16/20 UTC`)**:
   * Quét **Top 30 Binance Futures** thanh khoản `>= $50M/24h`, đồng bộ cache nến 100 ngày trước quét kết hợp `lastPrice` live.
-  * **Long**: `price > hi20`, `price > ema20 > ema50` (`O3`), `volRatio >= 1.25x` (`O2`), `ATR14 <= 16%`, funding `<= +0.05%/8h`.
-  * **Short**: `price < lo20`, `price < ema20 < ema50` (`O3`), `volRatio >= 1.25x` (`O2`), `ATR14 <= 16%`, funding `>= -0.05%/8h`.
+  * **Long**: `price > hi15`, `price > ema20 > ema50` (`O3`), `volRatio >= 1.25x` (`O2` trên `AvgVol20`), `ATR14 <= 16%`, funding `<= +0.05%/8h`.
+  * **Short**: `price < lo15`, `price < ema20 < ema50` (`O3`), `volRatio >= 1.25x` (`O2` trên `AvgVol20`), `ATR14 <= 16%`, funding `>= -0.05%/8h`.
 * **Risk Parity Sizing & Trần An Toàn**:
-  * Rủi ro tĩnh **3.0% Equity / Long** và **2.5% Equity / Short**, `SL = clamp(2.0 × ATR14, 6%–14%)`, trần slot `40%`, tổng giải ngân tối đa `1.05x Equity` (bị chặn dưới trần an toàn `.env` `MAINNET_MAX_TOTAL_EXPOSURE_USD=2000` / `MAX_TOTAL_EXPOSURE_USD=2000`).
+  * Rủi ro tĩnh **3.5% Equity / Long** và **3.0% Equity / Short**, `SL = clamp(2.0 × ATR14, 6%–14%)`, trần slot `45%`, tổng giải ngân tối đa `1.20x Equity` (bị chặn dưới trần an toàn `.env` `MAINNET_MAX_TOTAL_EXPOSURE_USD=2000` / `MAX_TOTAL_EXPOSURE_USD=2000`, `MAINNET_MAX_LEVERAGE=5`).
 * **Bảo vệ vị thế & Chống sập**:
-  * **Chandelier Trailing `2.5 × ATR14`** đối xứng kích hoạt từ `+5%` (`SELL STOP_MARKET` dùng `floor`, `BUY STOP_MARKET` dùng `ceil`, cập nhật `ATR14` hoàn chỉnh hàng ngày).
+  * **Chandelier Trailing `2.5 × ATR14`** đối xứng kích hoạt từ `+5%` (`SELL STOP_MARKET` dùng `floor`, `BUY STOP_MARKET` dùng `ceil`, cập nhật `ATR14` hoàn chỉnh hàng ngày cho cả vị thế ngoài Top 30).
   * Tự động đóng lệch pha khi BTC đảo chiều `EMA50` (`REGIME_ALIGN`), **Cooldown 24h**, và **Cầu chì ngày `-12%`** (sàn `$12`) miễn trừ giữ lại các lệnh đã khóa lãi `>= +1%`.
 * **Module lõi & Telegram Bot**:
   * Core: [`turtle-dual-strategy.ts`](./backend/src/portfolio/turtle-dual-strategy.ts), [`hybrid-worker.ts`](./backend/src/portfolio/hybrid-worker.ts), [`hybrid-live-notice.ts`](./backend/src/portfolio/hybrid-live-notice.ts)
-  * Tests (`v2.0.0`): [`v2-turtle-dual-ls.test.ts`](./backend/tests/unit/v2-turtle-dual-ls.test.ts) (`npm run build` sạch `0` lỗi; `16/16` unit suites liên quan / `146/146` tests passed).
+  * Tests (`v2.1.0`): [`v2-turtle-dual-ls.test.ts`](./backend/tests/unit/v2-turtle-dual-ls.test.ts), [`verify-v21-candb-audit.py`](./backend/scripts/verify-v21-candb-audit.py).
   * Bot Telegram: `/status`, `/lenh` (`/report`), `/pnl`, `/cashflow`, `/compounding`, `/universe`, `/shield`, `/grid`, `/agy`.
 
 ---

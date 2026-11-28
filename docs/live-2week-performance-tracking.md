@@ -116,3 +116,17 @@ Dựa trên dữ liệu kiểm thử thực nghiệm 1,500 ngày (2022–2026) v
   - Nâng trần an toàn `.env` (`MAINNET_MAX_TOTAL_EXPOSURE_USD` & `MAX_TOTAL_EXPOSURE_USD`) từ `100` ➔ **`2000 USDT`** và reload qua `ecosystem.config.cjs`, giữ sizing động `1.05 × Equity` chạy thông suốt không bị nghẽn khi tài khoản lãi kép.
 * **Chi tiết kỹ thuật & kiểm toán**: Xem [`docs/official-production-release-v2.0.0.md`](./official-production-release-v2.0.0.md).
 
+---
+
+## 8. Mốc Nâng Cấp Phiên Bản Chính Thức v2.1.0 & Kiểm Toán Độc Lập (`28/11/2026`)
+
+* **Thời điểm triển khai**: `28/11/2026 02:36 ICT` (nâng cấp `v2.1.0`) và hoàn tất hardening/kiểm toán lúc `08:30 ICT`.
+* **Thay đổi tham số chiến lược (`Turtle15 Dual L/S — O2+O3_R3.5% @4h`)**:
+  - Rút ngắn Donchian từ `20d` ➔ **`15d`** (giữ `AvgVol20 >= 1.25x`), nâng Risk Parity lên **`3.5%` Long / `3.0%` Short**, trần slot **`45%`**, tổng exposure tối đa **`1.20x` Equity**.
+* **Đối soát thực chiến (`07:45 ICT`)**:
+  - Vốn sàn: **~92.62 USDT** (`Wallet 92.36`, `Available 89.38`, `Strategy Net PnL: -8.39 USDT / -8.31%` so với vốn cơ sở `101.00 USDT`).
+  - Vị thế đang mở: `SHORT -0.040 XMRUSDT` @ `411.46`, `STOP_MARKET BUY` bảo vệ tại `468.23` (`bear_trend`, `0` ứng viên breakout mới ở phiên `00:00 UTC`).
+* **Hardening bảo vệ thực chiến**:
+  - Tách `fetchBtcDualSignal` sang `Promise.allSettled` (`8s` timeout), phòng ngừa `avgPrice === "0"` khi vào lệnh, giữ nến vị thế ngoài Top 30 luôn tươi cho Chandelier trailing, giãn nhịp `loadExchangeFilters` lệch pha khỏi `reconcileState`, và khóa `PORTFOLIO_EXECUTION_OWNER=PHASE2_HYBRID_MOM50_BTCGRID45_SL12_V1` + `MAINNET_MAX_LEVERAGE=5` trong `.env`.
+* **Chi tiết kỹ thuật & kiểm toán**: Xem [`docs/official-production-release-v2.1.0.md`](./official-production-release-v2.1.0.md).
+
