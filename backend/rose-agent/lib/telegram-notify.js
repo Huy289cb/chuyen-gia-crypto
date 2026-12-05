@@ -61,10 +61,12 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
       : 'ℹ️ Tham khảo / Trung tính';
 
   const rawSnippet = (msg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const tfTag = extraction.timeframe ? ` [${extraction.timeframe}]` : '';
+  const invTag = extraction.axisOrientation === 'inverted' ? ' · 🔄 Trục đảo ngược' : '';
   const lines = [
     `🌹 [ROSE PHÂN TÍCH] Tin mới #${msg.id}${parentMsg ? ` (Reply #${parentMsg.id})` : ''}${msg.hasPhoto ? ' 🖼️' : ''}`,
     ...(rawSnippet ? [`• Nội dung gốc: "${rawSnippet}"`] : []),
-    `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường / Bình luận'} · ${biasIcon}`,
+    `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường / Bình luận'}${tfTag} · ${biasIcon}${invTag}`,
     `• Tóm tắt: ${extraction.summaryVi || '(Không có mô tả)'}`,
   ];
 
@@ -72,7 +74,8 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
     lines.push(`• Nhận định: ${extraction.reasoningVi}`);
   }
   if (extraction.targetLow || extraction.targetHigh) {
-    lines.push(`• Vùng mục tiêu vẽ trên chart: ${extraction.targetLow ?? '?'} – ${extraction.targetHigh ?? '?'}`);
+    const supTag = extraction.supportOrInvalidation ? ` (Vô hiệu/HT: ${extraction.supportOrInvalidation})` : '';
+    lines.push(`• Vùng mục tiêu vẽ trên chart: ${extraction.targetLow ?? '?'} – ${extraction.targetHigh ?? '?'}${supTag}`);
   }
   if (crossCheck.snapshot?.price) {
     const fStr = crossCheck.snapshot.fundingPct8h !== null

@@ -6,8 +6,8 @@ const OPENROUTER_DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
 const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
 const JEV_MODEL = process.env.ROSE_JEV_MODEL || 'typesafe/jev-1.14';
-const VISION_PRIMARY_MODEL = process.env.ROSE_VISION_MODEL || 'google/gemini-2.5-flash-lite';
-const VISION_FALLBACK_MODEL = process.env.ROSE_VISION_FALLBACK_MODEL || 'qwen/qwen3-vl-8b-instruct';
+const VISION_PRIMARY_MODEL = process.env.ROSE_VISION_MODEL || 'google/gemini-3-flash-preview';
+const VISION_FALLBACK_MODEL = process.env.ROSE_VISION_FALLBACK_MODEL || 'qwen/qwen3-vl-235b-a22b-instruct';
 
 function getApiKey() {
   const key = (process.env.OPENROUTER_API_KEY || '').trim();
@@ -128,6 +128,29 @@ function extractJsonObject(raw) {
   }
 }
 
+function normalizeShortTicker(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!cleaned) return null;
+  return cleaned.replace(/(USDT|USDC|USD|PERP|\.P)$/i, '') || cleaned;
+}
+
+function normalizeVisionExtraction(parsed) {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  const out = { ...parsed };
+  if (out.primarySymbol) out.primarySymbol = normalizeShortTicker(out.primarySymbol);
+  if (Array.isArray(out.symbols)) {
+    out.symbols = Array.from(new Set(out.symbols.map(normalizeShortTicker).filter(Boolean)));
+  }
+  if (typeof out.timeframe === 'string' && out.timeframe.trim()) {
+    out.timeframe = out.timeframe.trim().toUpperCase();
+  }
+  if (typeof out.targetLow === 'number' && typeof out.targetHigh === 'number' && out.targetLow > out.targetHigh) {
+    [out.targetLow, out.targetHigh] = [out.targetHigh, out.targetLow];
+  }
+  return out;
+}
+
 async function callVisionModel(model, contentParts) {
   const apiKey = getApiKey();
   const res = await fetch(OPENROUTER_CHAT_URL, {
@@ -142,10 +165,10 @@ async function callVisionModel(model, contentParts) {
       model,
       messages: [{ role: 'user', content: contentParts }],
       temperature: 0.1,
-      max_tokens: 700,
+      max_tokens: 1100,
       response_format: { type: 'json_object' },
     }),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(45_000),
   });
 
   if (!res.ok) {
@@ -154,12 +177,12 @@ async function callVisionModel(model, contentParts) {
   }
   const data = await res.json();
   const textOut = data?.choices?.[0]?.message?.content || '';
-  const parsed = extractJsonObject(textOut);
-  if (!parsed) {
+  const rawParsed = extractJsonObject(textOut);
+  if (!rawParsed) {
     throw new Error(`Invalid JSON from ${model}: ${textOut.slice(0, 150)}`);
   }
   return {
-    parsed,
+    parsed: normalizeVisionExtraction(rawParsed),
     model: data?.model || model,
     costUsd: Number(data?.usage?.cost || 0),
   };
@@ -171,30 +194,50 @@ async function callVisionModel(model, contentParts) {
  */
 async function extractRoseWithVision({ msg, parentMsg, wikiContext, jevResult }) {
   const promptText = [
-    'Bạn là chuyên gia phân tích kỹ thuật crypto & đọc dữ liệu kênh Telegram Rose.',
-    'Nhiệm vụ: đọc kỹ tin nhắn mới (và bài gốc + ảnh gốc nếu đây là tin reply), đối chiếu với trí nhớ Wiki bên dưới, và trả về DUY NHẤT 1 JSON object hợp lệ.',
+    'Bạn là chuyên gia đọc chart TradingView & phân tích kỹ thuật crypto cho hệ thống theo dõi kênh Telegram Rose.',
+    'Nhiệm vụ: quan sát THẬT KỸ toàn bộ hình ảnh (cả bài hiện tại và bài gốc nếu là tin reply) kết hợp caption và ngữ cảnh Wiki, sau đó trả về DUY NHẤT 1 JSON object hợp lệ.',
     '',
-    'Lưu ý quan trọng về kênh Rose:',
-    '- Rose thường đăng ảnh chart TradingView có vẽ tay mũi tên/vùng giá (hồng/xanh/đỏ) hoặc ảnh bảng Volume/Open Interest kèm caption cực ngắn.',
-    '- Nếu là tin reply (kể cả chỉ có emoji như 🤔🤔🤔), phải kết hợp với bài gốc để hiểu Rose đang nhắc lại kịch bản nào.',
-    '- Không bịa giá nếu ảnh không có; chỉ điền số nhìn thấy rõ trên trục giá/mũi tên/bảng.',
-    '- Chú ý: nếu ảnh bị lật ngược ("Rotate your screen"), hãy đọc đúng xu hướng giá thực trên trục số.',
+    'QUY TRÌNH QUÉT CHART BẮT BUỘC (làm tuần tự trước khi kết luận):',
+    '1. ĐỌC MÃ COIN, GIÁ & KHUNG THỜI GIAN:',
+    '   - Kiểm tra cả góc trên bên trái LẪN thanh công cụ phía dưới ảnh (VD: "ETHUSD 4H", "10D", "1D", "1M", "1h") để lấy chính xác `timeframe` viết hoa chuẩn ("1H", "4H", "1D", "3D", "10D", "1W", "1M").',
+    '   - `primarySymbol` phải viết ngắn gọn chuẩn ticker gốc (VD: "BTC", "ETH", "ZEC", "FIGHT", "BLESS", KHÔNG kèm USD/USDT nếu là kèo 1 coin).',
+    '   - KHÔNG BỊA GIÁ/MÃ COIN: Chỉ điền `entryRef`/`targetLow`/`targetHigh` nếu nhìn thấy rõ con số trên ảnh chart/bảng thực tế; KHÔNG điền giá trị vốn hóa (Market Cap như 320M$) vào `entryRef`. Nếu là tin reply chỉ có chữ bâng quơ (không có ảnh kèm theo và không tìm thấy bài gốc) => KHÔNG được suy đoán mã coin hay bịa giá từ Wiki/trí nhớ sẵn có.',
+    '2. KIỂM TRA ĐẢO TRỤC Y & THANG LOG:',
+    '   - Đọc các con số trên trục Y bên phải từ TRÊN xuống DƯỚI:',
+    '     + Nếu số TĂNG DẦN từ trên xuống dưới (VD: 5,350 ở trên cùng -> 140,000 ở dưới đáy) hoặc caption ghi "Rotate your screen" => `axisOrientation = "inverted"`.',
+    '     + CẢNH BÁO QUAN TRỌNG CHO CHART ĐẢO NGƯỢC (`inverted`): Mọi chuyển động đi LÊN TRÊN màn hình là GIÁ ĐANG GIẢM SÂU VỀ PHÍA 0 (BEARISH — thủng hỗ trợ hướng về các con số nhỏ hơn ở nửa trên ảnh)! Đọc nến từ TRÁI sang PHẢI: nếu cụm nến mới nhất bên phải đang đi LÊN về phía số nhỏ hơn (VD từ 110,000 lên sát 49,571 trên trục) và chọc qua đường trendline => giá thực tế ĐÃ RƠI THỦNG HỖ TRỢ (BEARISH), tuyệt đối KHÔNG gọi là phá kháng cự hay BULLISH.',
+    '     + Nếu trục Y theo thang Log (khoảng cách từ 1,400 xuống 400 trông nhỏ nhưng giá trị giảm sâu ~70%), phải đọc đúng giá trị số thực trên trục Y.',
+    '3. QUÉT TOÀN BỘ VÙNG VẼ TAY TỪ TRÊN XUỐNG DƯỚI (`drawnZones`):',
+    '   - Liệt kê TẤT CẢ hộp chữ nhật tô màu (hồng/đỏ/xanh/vàng), đường xu hướng/tam giác, các chấm tròn, và mũi tên vẽ tay ở MỌI CAO ĐỘ từ đỉnh ảnh xuống tận đáy trục Y.',
+    '   - TUYỆT ĐỐI KHÔNG dừng lại ở vùng giá gần giá hiện tại nhất! Nếu giá hiện tại đã đâm thủng xuống dưới một hộp hồng phía trên (`broken_resistance`), PHẢI nhìn xuống phía dưới trục Y xem có hộp mục tiêu/hỗ trợ thứ hai nào nằm sâu bên dưới hay không (VD hộp hồng quanh 380–440 USD hoặc 40,700–43,200).',
+    '4. QUY TẮC GÁN `targetLow`, `targetHigh`, `supportOrInvalidation`:',
+    '   - Nếu `bias === "BEARISH"` và trên chart có mũi tên hướng xuống hoặc hộp hỗ trợ/mục tiêu nằm BÊN DƯỚI giá hiện tại (hoặc trong bài gốc được reply): `targetLow` và `targetHigh` PHẢI là vùng ĐÍCH HƯỚNG TỚI bên dưới (nơi mũi tên chỉ tới hoặc hộp dưới cùng; với chart đảo ngược thì vùng số nhỏ hơn ở nửa trên ảnh), KHÔNG lấy hộp kháng cự đã thủng ở phía trên! Đưa vùng đã bị thủng/mức vô hiệu kịch bản vào `supportOrInvalidation`.',
+    '   - Nếu `bias === "BULLISH"`: `targetLow` / `targetHigh` là vùng ĐÍCH PHÍA TRÊN mũi tên/hộp hướng tới; `supportOrInvalidation` là vùng hỗ trợ bên dưới.',
+    '5. PHÂN LOẠI `kind`:',
+    '   - `"directional_call"`: Có nhận định xu hướng rõ ràng cho 1 coin cụ thể (`BTC`, `ETH`, `ZEC`...) dựa trên chart/setup/bảng OI (kể cả khi caption để trống nhưng ảnh vẽ mũi tên/mô hình rõ ràng, HOẶC là tin reply có kèm một CHART MỚI vẽ breakdown/breakout/mục tiêu mới rõ ràng như "Broken-down Nightmare days ahead #ETH").',
+    '   - `"market_snapshot"`: Ảnh bảng giá nhiều coin ("Bloodbath weekend", bảng Volume 24h) hoặc nhận định nhiều coin chung chung không nhắm 1 kèo riêng lẻ.',
+    '   - `"thread_update"`: Tin reply cập nhật ngắn KHÔNG kèm chart mới đầy đủ setup, hoặc chỉ là emoji (`🤔🤔🤔`), `alright`, khoe lãi/vốn hóa (`+70%`, `x7`, `new ATH 320M$ Mc`) nhắc lại kịch bản gốc (khi có bài gốc đi kèm thì giữ đúng `primarySymbol`, `bias`, `targetLow/targetHigh` của kịch bản gốc; nếu thiếu bài gốc thì để `isMarketRelevant: false` hoặc `primarySymbol: null`).',
+    '   - `"commentary"`: Tin tức bên lề, meme, bình luận KOL (VD: tweet Elon Musk, quảng cáo chung chung) không phải tín hiệu phân tích kỹ thuật.',
     '',
-    'Schema JSON bắt buộc:',
+    'Schema JSON bắt buộc (điền tuần tự đúng các trường):',
     '{',
+    '  "axisOrientation": "normal" | "inverted" | "not_applicable",',
+    '  "drawnZones": [',
+    '    { "role": "target" | "broken_resistance" | "support" | "pattern" | "arrow_tip", "low": number | null, "high": number | null, "note": string }',
+    '  ],',
     '  "isMarketRelevant": boolean,',
     '  "kind": "directional_call" | "market_snapshot" | "thread_update" | "commentary",',
-    '  "primarySymbol": string | null, // Ticker ngắn gọn viết hoa, VD: "BTC", "ETH", "ZEC", "SOL" (hoặc null nếu toàn thị trường)',
-    '  "symbols": string[], // Danh sách các ticker được nhắc hoặc nổi bật trong ảnh/bảng',
+    '  "primarySymbol": string | null,',
+    '  "symbols": string[],',
+    '  "timeframe": string | null,',
+    '  "entryRef": number | null,',
+    '  "targetLow": number | null,',
+    '  "targetHigh": number | null,',
+    '  "supportOrInvalidation": number | null,',
     '  "bias": "BULLISH" | "BEARISH" | "NEUTRAL",',
-    '  "timeframe": string | null, // VD: "1D", "1h", "1M"',
-    '  "entryRef": number | null, // Giá hiện tại thấy trên chart/bảng của primarySymbol',
-    '  "targetLow": number | null, // Vùng mục tiêu thấp nhất vẽ bằng mũi tên/hộp (nếu có)',
-    '  "targetHigh": number | null, // Vùng mục tiêu cao nhất vẽ bằng mũi tên/hộp (nếu có)',
-    '  "supportOrInvalidation": number | null, // Vùng hỗ trợ/kháng cự đáng chú ý (nếu có)',
-    '  "confidence": number, // 0.0 đến 1.0',
+    '  "confidence": number,',
     '  "summaryVi": string, // Tóm tắt ngắn gọn 1-2 câu tiếng Việt những gì nhìn thấy trên chart/tin nhắn',
-    '  "reasoningVi": string // Giải thích ngắn lý do rút ra bias (OI tăng khi giảm, mũi tên chỉ vùng giá, đi ngược thị trường...)',
+    '  "reasoningVi": string // Giải thích ngắn lý do rút ra bias (OI tăng khi giảm, mũi tên chỉ vùng giá, trục lật ngược...)',
     '}',
     '',
     `Phân loại sơ bộ từ Jev (System 1): kind=${jevResult?.kind || 'unknown'}, score=${jevResult?.noulScore ?? 'N/A'}`,
