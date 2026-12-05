@@ -60,12 +60,17 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
       ? '⚠️ Ngược pha Turtle v2.1.0'
       : 'ℹ️ Tham khảo / Trung tính';
 
+  const rawSnippet = (msg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
   const lines = [
-    `🌹 [ROSE SHADOW] Phân tích tin #${msg.id}${parentMsg ? ` (Reply #${parentMsg.id})` : ''}`,
-    `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường'} · ${biasIcon}`,
+    `🌹 [ROSE PHÂN TÍCH] Tin mới #${msg.id}${parentMsg ? ` (Reply #${parentMsg.id})` : ''}${msg.hasPhoto ? ' 🖼️' : ''}`,
+    ...(rawSnippet ? [`• Nội dung gốc: "${rawSnippet}"`] : []),
+    `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường / Bình luận'} · ${biasIcon}`,
     `• Tóm tắt: ${extraction.summaryVi || '(Không có mô tả)'}`,
   ];
 
+  if (extraction.reasoningVi) {
+    lines.push(`• Nhận định: ${extraction.reasoningVi}`);
+  }
   if (extraction.targetLow || extraction.targetHigh) {
     lines.push(`• Vùng mục tiêu vẽ trên chart: ${extraction.targetLow ?? '?'} – ${extraction.targetHigh ?? '?'}`);
   }
@@ -89,8 +94,10 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
     } else {
       lines.push(`• 📝 Đã ghi sổ Shadow (Entry ${addedShadow.entryPrice}${lagStr} · SL giả lập -10%) & cập nhật Wiki · Gõ /rose xem bảng điểm`);
     }
+  } else if (extraction.isMarketRelevant) {
+    lines.push('• 📝 Đã lưu Wiki (tin tổng hợp/bình luận, không tính vào kèo đơn lẻ trên /rose)');
   } else {
-    lines.push('• 📝 Đã lưu Second Brain Wiki (chưa vào sổ hướng do không phải kèo đơn lẻ rõ ràng)');
+    lines.push('• 💬 Tin bình luận/bên lề — không ghi vào sổ kèo /rose');
   }
   return lines.join('\n');
 }

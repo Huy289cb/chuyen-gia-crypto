@@ -125,6 +125,11 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
   if (processedIds.has(m.id)) return;
 
   const msg = await persistRawMessage(client, m, sourceLabel, sourceId);
+  if (!msg.text && !msg.hasPhoto) {
+    processedIds.add(m.id);
+    saveProcessedIds(processedIds);
+    return;
+  }
   const parentMsg = await resolveParentMessage(client, entity, sourceLabel, sourceId, msg.replyToMsgId);
 
   const jevRes = await classifyWithJev({
@@ -134,12 +139,6 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
     parentText: parentMsg?.text || '',
   });
   console.log(`[RoseAgent] #${msg.id} Jev gate: relevant=${jevRes.isRelevant}, kind=${jevRes.kind}, ok=${jevRes.ok}`);
-
-  if (!jevRes.isRelevant) {
-    processedIds.add(msg.id);
-    saveProcessedIds(processedIds);
-    return;
-  }
 
   const guessSymbols = [];
   const combinedText = `${msg.text || ''} ${parentMsg?.text || ''}`;
@@ -151,7 +150,7 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
   const visionRes = await extractRoseWithVision({ msg, parentMsg, wikiContext, jevResult: jevRes });
   const extraction = visionRes.parsed;
   console.log(
-    `[RoseAgent] #${msg.id} Vision (${visionRes.model}): sym=${extraction.primarySymbol}, bias=${extraction.bias}, kind=${extraction.kind}`
+    `[RoseAgent] #${msg.id} Vision (${visionRes.model}): rel=${extraction.isMarketRelevant}, sym=${extraction.primarySymbol}, bias=${extraction.bias}, kind=${extraction.kind}`
   );
 
   const ledger = loadLedger();
@@ -165,10 +164,10 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
     recordAnalysisToWiki({ msg, parentMsg, extraction, crossCheck, ledger });
   }
 
-  processedIds.add(msg.id);
+  processedIds.add(m.id);
   saveProcessedIds(processedIds);
 
-  if (options.notifyTelegram && extraction.isMarketRelevant) {
+  if (options.notifyTelegram) {
     const notice = formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, addedShadow });
     await sendTelegramMessage(notice);
   }
