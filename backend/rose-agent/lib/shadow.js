@@ -226,6 +226,9 @@ async function buildCrossCheck(extraction, msgDateIso) {
 }
 
 function upsertShadowSignal(ledger, { msg, extraction, crossCheck }) {
+  // Only grade explicit technical chart/directional calls in the Shadow Win-Rate ledger.
+  // KOL/news commentary or general market snapshots still get analyzed & logged to Wiki/Telegram.
+  if (extraction.kind !== 'directional_call') return null;
   if (!crossCheck.resolvedSymbol) return null;
   if (extraction.bias !== 'BULLISH' && extraction.bias !== 'BEARISH') return null;
   const entryPx = crossCheck.historicalEntryPrice || crossCheck.snapshot?.price || extraction.entryRef;
