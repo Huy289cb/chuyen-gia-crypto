@@ -1,5 +1,7 @@
 import axios from 'axios';
+import fs from 'node:fs';
 import https from 'node:https';
+import path from 'node:path';
 import { isTelegramEnabled, telegramConfig } from '../config/telegram';
 import { createLiveTelegramSender } from './live-telegram-transport';
 import type { HybridLiveState } from './hybrid-worker';
@@ -256,6 +258,10 @@ function formatRegimeSummary(regime?: HybridLiveState['momentumRegime']): string
 export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveState | null): string {
   const cmd = rawCmd.trim().replace(/^\//, '').split(/\s+/)[0]?.toLowerCase() || '';
 
+  if (cmd === 'rose') {
+    return formatRoseShadowSummary();
+  }
+
   if (!state) {
     return '⏳ Worker đang đồng bộ dữ liệu sàn, vui lòng thử lại sau vài giây.';
   }
@@ -409,6 +415,10 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
       ].join('\n');
     }
 
+    case 'rose': {
+      return formatRoseShadowSummary();
+    }
+
     case 'compounding':
     case 'lai':
     case 'laikep': {
@@ -463,9 +473,122 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         '• /grid (hoặc /luoi) — Thông số biến động ATR-14 của BTC',
         '• /universe — Xem Top coin thanh khoản trong vũ trụ động',
         '• /shield — Trạng thái lá chắn Delist & Exploit',
+        '• /rose — Bảng điểm Shadow Agent theo dõi kênh Rose',
         '• /help — Danh sách lệnh hỗ trợ',
       ].join('\n');
     }
+  }
+}
+
+export function formatRoseShadowSummary(
+  ledgerPath = path.resolve(__dirname, '../../data/rose-brain/shadow-ledger.json')
+): string {
+  if (!fs.existsSync(ledgerPath)) {
+    return [
+      '🌹 BẢNG ĐIỂM ROSE (CHẠY GIẤY 0Đ)',
+      '• Trạng thái: ⏳ Chưa có dữ liệu theo dõi.',
+    ].join('\n');
+  }
+  try {
+    const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as {
+      stats?: {
+        totalSignals?: number;
+        primarySignals?: number;
+        followUps?: number;
+        active?: number;
+        closed?: number;
+        wins?: number;
+        losses?: number;
+        netPnlUsd?: number;
+      };
+      signals?: Array<{
+        msgId: number;
+        createdAt?: string;
+        symbol: string;
+        bias: string;
+        entryPrice: number;
+        currentPrice?: number;
+        chartLagPct?: number | null;
+        isFollowUp?: boolean;
+        status: string;
+        closeReason?: string | null;
+        livePnlPct?: number | null;
+        maePct?: number | null;
+        netPnlPct?: number | null;
+        exitPrice?: number | null;
+      }>;
+    };
+    const st = ledger.stats || {};
+    const sigs = ledger.signals || [];
+    const primarySigs = sigs.filter((s) => !s.isFollowUp);
+    const primaryCount = st.primarySignals ?? primarySigs.length;
+    const followUps = st.followUps ?? sigs.filter((s) => s.isFollowUp).length;
+    const active = st.active ?? primarySigs.filter((s) => s.status === 'ACTIVE').length;
+    const closed = st.closed ?? primarySigs.filter((s) => s.status === 'CLOSED').length;
+    const wins = st.wins || 0;
+    const losses = st.losses || 0;
+    const netUsd = Number(st.netPnlUsd || 0);
+    const wr = closed > 0 ? `${((wins / closed) * 100).toFixed(1)}%` : 'Chưa có';
+
+    const closedList = primarySigs.filter((s) => s.status === 'CLOSED');
+    const winSum = closedList.filter((s) => (s.netPnlPct || 0) > 0).reduce((a, b) => a + (b.netPnlPct || 0), 0);
+    const lossSum = Math.abs(
+      closedList.filter((s) => (s.netPnlPct || 0) <= 0).reduce((a, b) => a + (b.netPnlPct || 0), 0)
+    );
+    const pf = lossSum > 0 ? (winSum / lossSum).toFixed(2) : winSum > 0 ? 'Chưa có lệnh thua' : 'Chưa có';
+
+    const fmtPx = (v?: number | null): string =>
+      v !== undefined && v !== null && Number.isFinite(v) ? px(v) : '?';
+    const fmtPct = (v?: number | null): string =>
+      v !== undefined && v !== null && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : '?';
+
+    const lines = [
+      '🌹 BẢNG ĐIỂM ROSE (CHẠY GIẤY 0Đ — KHÔNG DÙNG TIỀN THẬT)',
+      `• Kèo chính theo dõi: ${primaryCount} kèo (${active} đang chạy · ${closed} đã chốt)`,
+      ...(followUps > 0 ? [`• Bài nhắc lại cùng sóng (24h): ${followUps} bài (không đếm trùng)`] : []),
+      `• Kết quả đã chốt: ${wins} thắng / ${losses} thua (Tỉ lệ thắng: ${wr} · Hệ số lời/lỗ: ${pf})`,
+      `• Lãi/lỗ giả lập ($100/kèo, đã trừ phí & SL -10%): ${netUsd >= 0 ? '+' : ''}${netUsd.toFixed(2)} USDT`,
+      '• Tiêu chuẩn tin cậy: Cần >= 30 kèo chốt & PF >= 1.30 mới xét dùng.',
+    ];
+
+    const recentPrimary = primarySigs.slice(-5).reverse();
+    if (recentPrimary.length > 0) {
+      lines.push('', '📌 Chi tiết các kèo chính gần nhất:');
+      for (const r of recentPrimary) {
+        const dirText = r.bias === 'BULLISH' ? 'Hô TĂNG' : r.bias === 'BEARISH' ? 'Hô GIẢM' : 'Trung tính';
+        const dateTag = r.createdAt ? `${r.createdAt.slice(8, 10)}/${r.createdAt.slice(5, 7)}` : '';
+        const name = coin(r.symbol);
+        let statusLine = '';
+        if (r.status === 'CLOSED') {
+          const isWin = (r.netPnlPct || 0) > 0;
+          const reasonVi =
+            r.closeReason === 'TARGET_HIT'
+              ? 'Chạm vùng mục tiêu'
+              : r.closeReason === 'SL_10_HIT'
+              ? 'Dính SL giả lập -10%'
+              : 'Hết hạn 7 ngày';
+          statusLine = `${isWin ? '✅' : '🛑'} ${name} · ${dirText} (${dateTag}): ${reasonVi} (${fmtPct(r.netPnlPct)})`;
+        } else {
+          statusLine = `⏳ ${name} · ${dirText} (${dateTag}): Đang chạy ${fmtPct(r.livePnlPct)}`;
+        }
+        const pricePart =
+          r.status === 'CLOSED'
+            ? `Vào ${fmtPx(r.entryPrice)} ➔ Chốt ${fmtPx(r.exitPrice)}`
+            : `Vào ${fmtPx(r.entryPrice)} ➔ Hiện tại ${fmtPx(r.currentPrice ?? r.entryPrice)}`;
+        const extras: string[] = [];
+        if (r.chartLagPct !== undefined && r.chartLagPct !== null) {
+          extras.push(`Lệch ảnh ${fmtPct(r.chartLagPct)}`);
+        }
+        if (r.maePct !== undefined && r.maePct !== null && r.maePct < 0) {
+          extras.push(`Giật ngược xấu nhất ${r.maePct.toFixed(1)}%`);
+        }
+        lines.push(`• ${statusLine}`);
+        lines.push(`   ${pricePart}${extras.length ? ` (${extras.join(' · ')})` : ''}`);
+      }
+    }
+    return lines.join('\n');
+  } catch {
+    return '🌹 BẢNG ĐIỂM ROSE: ⚠️ Lỗi đọc dữ liệu shadow-ledger.json.';
   }
 }
 
@@ -485,6 +608,7 @@ export const HYBRID_KNOWN_COMMANDS = new Set([
   'grid', 'luoi',
   'universe', 'vutru',
   'shield', 'lachang',
+  'rose',
   'help', 'trogiup', 'start',
 ]);
 

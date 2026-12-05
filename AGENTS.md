@@ -1,3 +1,18 @@
+<!-- research-plan-rose-shadow-agent-harness-20261205 -->
+# Hiện hành 05/12 11:15 — Triển Khai Rose Shadow Agent Harness (`Jev 1.14 + Karpathy Second Brain + OpenRouter Vision`)
+
+1. **Mục Tiêu & Ràng Buộc Tài Nguyên VPS (`956 MiB` RAM)**:
+   - Đã chạy tiến trình PM2 độc lập `crypto-rose-agent` (`max_memory_restart: 120M`) nghe tin nhắn/ảnh từ kênh kín `Rose 🌹` (`-1001127985395`) qua Node.js `GramJS` (`read-only`), **cách ly 100% khỏi bot live `v2.1.0`** (`crypto-hybrid-live`).
+   - Không chạy Local LLM, không Vector DB, không spawn CLI `agy` cho mỗi tin nhắn.
+2. **Kiến Trúc 5 Lớp Đã Triển Khai (`docs/plan/2026-12-05-rose-shadow-agent-harness-plan.md`)**:
+   - **Phase 0**: Đã smoke test thành công OpenRouter `typesafe/jev-1.14` (`/api/alpha/decisions`) + Vision `google/gemini-2.5-flash-lite` (fallback `qwen/qwen3-vl-8b-instruct`) bằng `OPENROUTER_API_KEY` sẵn có.
+   - **Phase 1**: Đã dựng kho trí nhớ **Karpathy Second Brain** bằng Markdown thuần tại `backend/data/rose-brain/` (`SCHEMA.md`, `raw/` bất biến, `wiki/index.md`, `wiki/log.md`, `wiki/sources/rose.md`, `wiki/coins/*.md`, `shadow-ledger.json`).
+   - **Phase 2–3**: Listener `GramJS` (`backend/rose-agent/index.js`, có `Reply Thread Resolution` kéo cả tin/ảnh gốc khi Rose reply) ➔ `Jev` (`System 1` lọc/phân loại) ➔ `OpenRouter Vision` (`System 2` bóc JSON) ➔ đọc/cập nhật Wiki ➔ đối chiếu `Turtle v2.1.0` & báo Telegram.
+   - **Phase 4**: Shadow Price Tracker (`lib/shadow.js`: tính `chartLagPct`, `MAE/MFE` theo nến 1h Binance, SL giả lập `-10%`, chống lặp sóng `24h`, trừ `0.16%` phí/trượt giá), bổ sung lệnh `/rose` tiếng Việt (`hybrid-live-notice.ts`), đánh giá sau `>= 30` kèo chính đóng (`PF >= 1.30`).
+   - **Roadmap Dài Hạn (Phase 5–7 — CHƯA IMPLEMENT)**: Nâng cấp dần Agent Harness thành **Autonomous System Maintainer** theo 3 nấc: *Phase 5 Ops Observer* ➔ *Phase 6 Safe Auto-Remediation* ➔ *Phase 7 Code Maintenance Copilot* (bắt buộc duyệt tay trước deploy).
+   - **Trạng thái**: **Phase 0–4 ĐÃ TRIỂN KHAI & CHẠY LIVE SHADOW** (`crypto-rose-agent` + `crypto-telegram-bot` online); **Phase 5–7 ĐANG TRONG ROADMAP**.
+<!-- /research-plan-rose-shadow-agent-harness-20261205 -->
+
 <!-- official-production-release-v2-1-0-20261128 -->
 # Hiện hành 28/11 08:30 — Triển khai Phiên bản Chính thức v2.1.0: Turtle15 Dual L/S (`O2+O3_R3.5% @4h`) & Hardening Kiểm toán
 

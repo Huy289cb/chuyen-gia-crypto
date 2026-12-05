@@ -8,6 +8,7 @@ import {
   formatHybridRebalanceNotice,
   formatHybridStopNotice,
   formatHybridCommandResponse,
+  formatRoseShadowSummary,
   HYBRID_KNOWN_COMMANDS,
 } from '../../src/portfolio/hybrid-live-notice';
 import { formatToTick } from '../../src/portfolio/hybrid-worker';
@@ -158,5 +159,30 @@ describe('hybrid live telegram notices', () => {
 
     // Missing file returns null gracefully
     expect(loadHybridLiveStateFromDisk(path.join(tmpDir, 'non-existent.json'))).toBeNull();
+  });
+
+  it('formats /rose shadow summary from ledger file and handles missing file', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rose-test-'));
+    const missing = formatRoseShadowSummary(path.join(tmpDir, 'missing.json'));
+    expect(missing).toContain('Chưa có dữ liệu');
+
+    const ledgerPath = path.join(tmpDir, 'shadow-ledger.json');
+    fs.writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        stats: { totalSignals: 3, primarySignals: 2, followUps: 1, active: 1, closed: 1, wins: 1, losses: 0, netPnlUsd: 6.5 },
+        signals: [
+          { msgId: 100, createdAt: '2026-12-03T22:00:00Z', symbol: 'BTCUSDT', bias: 'BEARISH', entryPrice: 60000, exitPrice: 56100, chartLagPct: 0.4, maePct: -1.2, status: 'CLOSED', closeReason: 'TARGET_HIT', netPnlPct: 6.5 },
+          { msgId: 101, createdAt: '2026-12-04T10:00:00Z', symbol: 'ETHUSDT', bias: 'BEARISH', entryPrice: 1500, currentPrice: 1470, livePnlPct: 2.0, maePct: -3.5, status: 'ACTIVE' },
+          { msgId: 102, createdAt: '2026-12-04T14:00:00Z', symbol: 'ETHUSDT', bias: 'BEARISH', entryPrice: 1480, isFollowUp: true, status: 'FOLLOW_UP' },
+        ],
+      })
+    );
+    const report = formatRoseShadowSummary(ledgerPath);
+    expect(report).toContain('BẢNG ĐIỂM ROSE');
+    expect(report).toContain('Tỉ lệ thắng: 100.0%');
+    expect(report).toContain('+6.50 USDT');
+    expect(report).toContain('Bài nhắc lại cùng sóng (24h): 1 bài');
+    expect(HYBRID_KNOWN_COMMANDS.has('rose')).toBe(true);
   });
 });
