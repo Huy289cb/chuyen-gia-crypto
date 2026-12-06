@@ -61,12 +61,21 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
       : 'ℹ️ Tham khảo / Trung tính';
 
   const rawSnippet = (msg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const rawSym = (crossCheck.resolvedSymbol || extraction.primarySymbol || '').toUpperCase();
+  const isDominanceIndex = rawSym === 'BTCD' || rawSym === 'BTC.D' || rawSym === 'USDTD' || rawSym === 'USDT.D';
+  const domNote =
+    isDominanceIndex && extraction.bias === 'BEARISH'
+      ? ' (🟢 Giảm thị phần = Tốt cho Altcoin)'
+      : isDominanceIndex && extraction.bias === 'BULLISH'
+      ? ' (⚠️ Tăng thị phần = Hút máu Altcoin)'
+      : '';
+
   const tfTag = extraction.timeframe ? ` [${extraction.timeframe}]` : '';
   const invTag = extraction.axisOrientation === 'inverted' ? ' · 🔄 Trục đảo ngược' : '';
   const lines = [
     `🌹 [ROSE PHÂN TÍCH] Tin mới #${msg.id}${parentMsg ? ` (Reply #${parentMsg.id})` : ''}${msg.hasPhoto ? ' 🖼️' : ''}`,
     ...(rawSnippet ? [`• Nội dung gốc: "${rawSnippet}"`] : []),
-    `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường / Bình luận'}${tfTag} · ${biasIcon}${invTag}`,
+    `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường / Bình luận'}${tfTag} · ${biasIcon}${domNote}${invTag}`,
     `• Tóm tắt: ${extraction.summaryVi || '(Không có mô tả)'}`,
   ];
 
