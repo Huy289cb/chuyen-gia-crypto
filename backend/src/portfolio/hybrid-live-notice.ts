@@ -181,6 +181,26 @@ export function formatHybridTpNotice(input: { symbol: string; qty: number; exitP
   ].join('\n');
 }
 
+export function formatHybridPartialTpNotice(input: {
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  closedQty: number;
+  residualQty: number;
+  entryPrice: number;
+  markPrice: number;
+  returnPct: number;
+  realizedPnlUsd: number;
+  residualSlPrice: number;
+}): string {
+  const dirLabel = input.side === 'LONG' ? 'LONG' : 'SHORT';
+  return [
+    `💰 CHỐT LỜI TỪNG PHẦN 50% (+18%+) — ${coin(input.symbol)} (${dirLabel})`,
+    `• Đã chốt: ${qtyText(input.closedQty)} ${coin(input.symbol)} @ ${px(input.markPrice)} (+${input.returnPct.toFixed(1)}%)`,
+    `• Tiền lãi ước tính: ${usd(input.realizedPnlUsd, true)}`,
+    `• Giữ lại: ${qtyText(input.residualQty)} ${coin(input.symbol)} gồng Chandelier 2.5x ATR (SL khóa lãi >= +1%: ${px(input.residualSlPrice)})`,
+  ].join('\n');
+}
+
 export function formatHybridCashFlowNotice(input: {
   type: 'DEPOSIT' | 'WITHDRAWAL';
   amount: number;
@@ -328,12 +348,14 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
           else if (p.ratchetTier === 'lock' || p.ratchetTier === 'lock1' || p.ratchetTier === 'lock2' || p.ratchetTier === 'lock3') {
             tierNote = '🔒 SL Khóa lãi (>= +1%):';
           }
-          lines.push(`• ${sideLabel(p.qty)} ${qtyText(p.qty)} ${coin(p.symbol)}: ${stateStr} ${usd(p.unrlPnl, true)}`);
+          const tpTag = p.partialTpDone ? ' · [Đã chốt 50%]' : '';
+          lines.push(`• ${sideLabel(p.qty)} ${qtyText(p.qty)} ${coin(p.symbol)}: ${stateStr} ${usd(p.unrlPnl, true)}${tpTag}`);
           lines.push(`   Giá vào: ${px(p.entryPrice)} | Hiện tại: ${px(p.markPrice)} | ${tierNote} ${px(p.slPrice)}`);
         }
       }
       lines.push('');
       lines.push(`• Bộ lọc: Donchian 15d + EMA20/EMA50 đồng pha + Vol >= 1.25x @4h`);
+      lines.push(`• Chốt lời: Partial TP 50% tại +18% · phần dư gồng Chandelier 2.5x ATR`);
       lines.push(`• Cửa chặn BTC: Long freeze <= -4.0% · Short freeze >= +4.0% (24h)`);
       lines.push(`• Trần rủi ro: ${usd(dailyLimit)}/ngày (giữ nguyên lệnh đã khóa lãi >= +1%)`);
       return lines.join('\n');

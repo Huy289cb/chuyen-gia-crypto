@@ -21,7 +21,9 @@ import {
   TURTLE_MAX_TOTAL_EXPOSURE_PCT,
   ceilPriceToTickSize,
   computeChandelierStop,
+  computePartialTakeProfitPlan,
   computeRiskParityOrderUsd,
+  PARTIAL_TP_TRIGGER_PCT,
   computeTurtleIndicators,
   evaluateTurtleBreakoutCandidate,
   floorPriceToTickSize,
@@ -644,6 +646,164 @@ describe('v2.1.0 Strategy: O2+O3_R3.5% @4h (Turtle15 Dual L/S)', () => {
       expect(prefetchSpy).toHaveBeenCalledTimes(1);
       expect(prefetchSpy.mock.calls[0][0]).toContain('OUTSIDE30USDT');
       prefetchSpy.mockRestore();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('computes 50% Partial TP @ +18% safely across LONG/SHORT, stepSize, and minNotional dust guards', () => {
+    expect(PARTIAL_TP_TRIGGER_PCT).toBe(0.18);
+
+    // Exact live XMRUSDT SHORT scenario: -0.04 @ 411.46 -> mark 295.5 (+28.18%) -> close 0.02 BUY, leave -0.02
+    const xmrPlan = computePartialTakeProfitPlan({
+      side: 'SHORT',
+      signedQty: -0.04,
+      entryPrice: 411.46,
+      markPrice: 295.5,
+      stepSize: 0.001,
+      minQty: 0.001,
+      minNotional: 5,
+    });
+    expect(xmrPlan.shouldExecute).toBe(true);
+    expect(xmrPlan.closeAbsQty).toBe(0.02);
+    expect(xmrPlan.residualSignedQty).toBe(-0.02);
+    expect(xmrPlan.closeSide).toBe('BUY');
+    expect(xmrPlan.estimatedRealizedPnlUsd).toBeCloseTo(2.3192, 3);
+
+    // LONG position at +17.9% does NOT trigger
+    const belowPlan = computePartialTakeProfitPlan({
+      side: 'LONG',
+      signedQty: 10,
+      entryPrice: 10,
+      markPrice: 11.79,
+      stepSize: 0.1,
+      minNotional: 5,
+    });
+    expect(belowPlan.shouldExecute).toBe(false);
+    expect(belowPlan.reason).toBe('below_trigger');
+
+    // Already done does NOT re-trigger
+    const donePlan = computePartialTakeProfitPlan({
+      side: 'LONG',
+      signedQty: 10,
+      entryPrice: 10,
+      markPrice: 13.0,
+      partialTpDone: true,
+      stepSize: 0.1,
+      minNotional: 5,
+    });
+    expect(donePlan.shouldExecute).toBe(false);
+
+    // Guards against sub-minNotional dust (< $5 * 1.02)
+    const dustPlan = computePartialTakeProfitPlan({
+      side: 'SHORT',
+      signedQty: -0.02,
+      entryPrice: 411.46,
+      markPrice: 295.5,
+      stepSize: 0.001,
+      minNotional: 5,
+    });
+    expect(dustPlan.shouldExecute).toBe(false);
+    expect(dustPlan.reason).toBe('below_min_notional');
+
+    // Enforces >= +1% residual SL lock once partialTpDone is true
+    const lockShort = computeChandelierStop({
+      side: 'SHORT',
+      entryPrice: 411.46,
+      extremePrice: 400,
+      currentSl: 450,
+      maxRet: 0.18,
+      atr14Pct: 0.15, // Wide 2.5*15% = +37.5% above extreme would exceed entry!
+      tickSize: 0.01,
+      partialTpDone: true,
+    });
+    expect(lockShort.targetSl).toBeLessThanOrEqual(411.46 * 0.99);
+    expect(lockShort.tier).toBe('lock');
+  });
+
+  it('executes 50% Partial TP once on tick(), shrinks Binance STOP_MARKET qty cleanly, and reconciles stop qty drift', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-partial-tp-'));
+    const worker = new HybridLiveWorker({ stateDir: tmpDir });
+
+    (worker as unknown as { exchangeFilters: Record<string, { stepSize: number; tickSize: number; minQty: number; minNotional: number }> }).exchangeFilters = {
+      XMRUSDT: { stepSize: 0.001, tickSize: 0.01, minQty: 0.001, minNotional: 5 },
+      BTCUSDT: { stepSize: 0.001, tickSize: 0.1, minQty: 0.001, minNotional: 100 },
+    };
+    (worker as unknown as { dynamicUniverseScanner: { getUniverse: () => string[]; getState: () => { lastUpdatedAt: string } } }).dynamicUniverseScanner = {
+      getUniverse: () => ['XMRUSDT', 'BTCUSDT'],
+      getState: () => ({ lastUpdatedAt: new Date().toISOString() }),
+    };
+    (worker as unknown as { currentDay: string }).currentDay = new Date().toISOString().slice(0, 10);
+    (worker as unknown as { dayStartEquity: number }).dayStartEquity = 100;
+    (worker as unknown as { lastScanBucket4h: string }).lastScanBucket4h = getCurrent4hBucketUtc();
+    (worker as unknown as { nativeStops: Set<string> }).nativeStops.add('XMRUSDT');
+    worker.ratchetState.set('XMRUSDT', {
+      side: 'SHORT',
+      entryPrice: 411.46,
+      currentSl: 304.26,
+      initialSlPct: 0.14,
+      extremePrice: 238.16,
+      maxRet: 0.42,
+      atr14Pct: 0.11,
+      tier: 'lock',
+      entryTime: 1000,
+      partialTpDone: false,
+    });
+
+    const marketCalls: Array<{ side: string; quantity: string; reduceOnly?: boolean }> = [];
+    const stopCalls: Array<{ side: string; quantity: string; stopPrice: string; clientOrderId: string }> = [];
+    const cancelCalls: string[] = [];
+    let currentQty = '-0.04';
+
+    (worker as unknown as { broker: LiveBroker }).broker = {
+      getAccount: vi.fn().mockResolvedValue({
+        totalMarginBalance: '106',
+        totalWalletBalance: '101',
+        availableBalance: '102',
+        totalUnrealizedProfit: '4.6',
+        assets: [],
+      }),
+      getPositions: vi.fn().mockImplementation(async () => [
+        { symbol: 'XMRUSDT', positionAmt: currentQty, entryPrice: '411.46', markPrice: '295.50', positionSide: 'BOTH' },
+      ]),
+      submitMarketOrder: vi.fn().mockImplementation(async (order) => {
+        marketCalls.push({ side: order.side, quantity: order.quantity, reduceOnly: order.reduceOnly });
+        currentQty = '-0.020';
+        return { orderId: 101, clientOrderId: order.clientOrderId, symbol: order.symbol, status: 'FILLED', executedQty: order.quantity, avgPrice: '295.50' };
+      }),
+      getOpenAlgoOrders: vi.fn().mockResolvedValue([
+        { symbol: 'XMRUSDT', orderType: 'STOP_MARKET', algoStatus: 'NEW', clientAlgoId: 'old_xmr_sl', origQty: '0.040' },
+      ]),
+      submitStopMarketOrder: vi.fn().mockImplementation(async (order) => {
+        stopCalls.push({ side: order.side, quantity: order.quantity, stopPrice: order.stopPrice, clientOrderId: order.clientOrderId });
+        return { orderId: 102, clientOrderId: order.clientOrderId, symbol: order.symbol, status: 'NEW', executedQty: '0' };
+      }),
+      cancelAlgoOrder: vi.fn().mockImplementation(async (_sym, clientAlgoId) => {
+        cancelCalls.push(clientAlgoId);
+        return { success: true };
+      }),
+    } as unknown as LiveBroker;
+
+    try {
+      // Tick 1: triggers Partial TP 50% (0.02 BUY reduceOnly) and immediately shrinks STOP_MARKET qty to 0.020
+      await (worker as unknown as { tick: () => Promise<void> }).tick();
+      expect(marketCalls).toHaveLength(1);
+      expect(marketCalls[0]).toEqual({ side: 'BUY', quantity: '0.020', reduceOnly: true });
+      expect(stopCalls).toHaveLength(1);
+      expect(stopCalls[0].quantity).toBe('0.020');
+      expect(stopCalls[0].side).toBe('BUY');
+      expect(cancelCalls).toContain('old_xmr_sl');
+      expect(worker.ratchetState.get('XMRUSDT')?.partialTpDone).toBe(true);
+      expect(worker.activeTrackedPositions.get('XMRUSDT')?.qty).toBe(-0.02);
+
+      // Tick 2: already partialTpDone -> MUST NOT fire second partial market order
+      await (worker as unknown as { tick: () => Promise<void> }).tick();
+      expect(marketCalls).toHaveLength(1);
+
+      // Simulate stale Binance STOP_MARKET qty during reconciliation -> auto-replaces to 0.020
+      await worker.reconcileState();
+      expect(stopCalls).toHaveLength(2);
+      expect(stopCalls[1].quantity).toBe('0.020');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

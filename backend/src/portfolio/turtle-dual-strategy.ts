@@ -32,6 +32,9 @@ export const TURTLE_SL_MIN_PCT = 0.06;
 export const TURTLE_SL_MAX_PCT = 0.14;
 export const CHANDELIER_ATR_MULT = 2.5;
 export const CHANDELIER_ACTIVATION_PCT = 0.05;
+export const PARTIAL_TP_TRIGGER_PCT = 0.18;
+export const PARTIAL_TP_CLOSE_FRAC = 0.50;
+export const PARTIAL_TP_RESIDUAL_LOCK_PCT = 0.012; // >= +1.2% floor guarantees >= +1% lock even after tick rounding
 
 export const TURTLE_LONG_SLOTS = 3;
 export const TURTLE_SHORT_SLOTS = 2;
@@ -382,6 +385,92 @@ export function computeRiskParityOrderUsd(input: {
   return { allocUsd };
 }
 
+export interface PartialTakeProfitPlan {
+  shouldExecute: boolean;
+  reason?: string;
+  currentRet: number;
+  closeAbsQty: number;
+  residualAbsQty: number;
+  residualSignedQty: number;
+  closeSide: 'BUY' | 'SELL';
+  estimatedRealizedPnlUsd: number;
+}
+
+/**
+ * Evaluates whether an open Turtle position qualifies for a one-time 50% Partial TP at >= +18%.
+ * Enforces exchange stepSize, minQty, and minNotional (+2% buffer) on BOTH closed and residual slices
+ * so partial closes never fail or leave un-tradable sub-minNotional dust.
+ */
+export function computePartialTakeProfitPlan(input: {
+  side: TurtleSide;
+  signedQty: number;
+  entryPrice: number;
+  markPrice: number;
+  partialTpDone?: boolean;
+  stepSize: number;
+  minQty?: number;
+  minNotional?: number;
+}): PartialTakeProfitPlan {
+  const noop = (reason: string, currentRet = 0): PartialTakeProfitPlan => ({
+    shouldExecute: false,
+    reason,
+    currentRet,
+    closeAbsQty: 0,
+    residualAbsQty: Math.abs(input.signedQty),
+    residualSignedQty: input.signedQty,
+    closeSide: input.signedQty >= 0 ? 'SELL' : 'BUY',
+    estimatedRealizedPnlUsd: 0,
+  });
+
+  if (input.partialTpDone) return noop('already_executed');
+  const absQty = Math.abs(input.signedQty);
+  if (
+    absQty <= 0 ||
+    !Number.isFinite(input.entryPrice) ||
+    input.entryPrice <= 0 ||
+    !Number.isFinite(input.markPrice) ||
+    input.markPrice <= 0
+  ) {
+    return noop('invalid_position');
+  }
+
+  const currentRet =
+    input.side === 'LONG'
+      ? (input.markPrice - input.entryPrice) / input.entryPrice
+      : (input.entryPrice - input.markPrice) / input.entryPrice;
+
+  if (!Number.isFinite(currentRet) || currentRet < PARTIAL_TP_TRIGGER_PCT) {
+    return noop('below_trigger', Number.isFinite(currentRet) ? currentRet : 0);
+  }
+
+  const step = Number.isFinite(input.stepSize) && input.stepSize > 0 ? input.stepSize : 0.001;
+  const decimals = stepDecimals(step);
+  const closeAbsQty = Number((Math.floor((absQty * PARTIAL_TP_CLOSE_FRAC) / step + 1e-9) * step).toFixed(decimals));
+  const residualAbsQty = Number((absQty - closeAbsQty).toFixed(decimals));
+  const minQty = Number.isFinite(input.minQty) && (input.minQty ?? 0) > 0 ? (input.minQty as number) : step;
+  const minNotional = Number.isFinite(input.minNotional) && (input.minNotional ?? 0) > 0 ? (input.minNotional as number) : 5.0;
+  const guardedNotional = minNotional * 1.02;
+
+  if (closeAbsQty < minQty || residualAbsQty < minQty) {
+    return noop('below_min_qty', currentRet);
+  }
+  if (closeAbsQty * input.markPrice < guardedNotional || residualAbsQty * input.markPrice < guardedNotional) {
+    return noop('below_min_notional', currentRet);
+  }
+
+  const dir = input.side === 'LONG' ? 1 : -1;
+  const estimatedRealizedPnlUsd = (input.markPrice - input.entryPrice) * closeAbsQty * dir;
+  return {
+    shouldExecute: true,
+    currentRet,
+    closeAbsQty,
+    residualAbsQty,
+    residualSignedQty: input.side === 'LONG' ? residualAbsQty : -residualAbsQty,
+    closeSide: input.side === 'LONG' ? 'SELL' : 'BUY',
+    estimatedRealizedPnlUsd,
+  };
+}
+
 export function computeChandelierStop(input: {
   side: TurtleSide;
   entryPrice: number;
@@ -390,16 +479,20 @@ export function computeChandelierStop(input: {
   maxRet: number;
   atr14Pct: number;
   tickSize?: number;
+  partialTpDone?: boolean;
 }): { targetSl: number; tier: ChandelierTier; shouldUpdate: boolean } {
   const tickSize = input.tickSize ?? 0;
-  if (input.maxRet < CHANDELIER_ACTIVATION_PCT) {
+  if (input.maxRet < CHANDELIER_ACTIVATION_PCT && !input.partialTpDone) {
     return { targetSl: input.currentSl, tier: 'initial', shouldUpdate: false };
   }
 
   const atr = Number.isFinite(input.atr14Pct) && input.atr14Pct > 0 ? input.atr14Pct : 0.05;
   if (input.side === 'LONG') {
     const rawCandidate = input.extremePrice * Math.max(0.01, 1.0 - CHANDELIER_ATR_MULT * atr);
-    const aligned = floorPriceToTickSize(rawCandidate, tickSize);
+    const minResidualLock = input.partialTpDone
+      ? input.entryPrice * (1.0 + PARTIAL_TP_RESIDUAL_LOCK_PCT)
+      : 0;
+    const aligned = floorPriceToTickSize(Math.max(rawCandidate, minResidualLock), tickSize);
     const targetSl = aligned > input.currentSl ? aligned : input.currentSl;
     const shouldUpdate = targetSl > input.currentSl * 1.0005;
     const tier: ChandelierTier =
@@ -413,7 +506,10 @@ export function computeChandelierStop(input: {
 
   // SHORT: extremePrice is lowest mark seen; stop trails ABOVE extremePrice
   const rawCandidate = input.extremePrice * (1.0 + CHANDELIER_ATR_MULT * atr);
-  const aligned = ceilPriceToTickSize(rawCandidate, tickSize);
+  const maxResidualLock = input.partialTpDone
+    ? input.entryPrice * (1.0 - PARTIAL_TP_RESIDUAL_LOCK_PCT)
+    : Infinity;
+  const aligned = ceilPriceToTickSize(Math.min(rawCandidate, maxResidualLock), tickSize);
   const targetSl = input.currentSl > 0 && aligned < input.currentSl ? aligned : (input.currentSl <= 0 ? aligned : input.currentSl);
   const shouldUpdate = targetSl < input.currentSl * 0.9995;
   const tier: ChandelierTier =

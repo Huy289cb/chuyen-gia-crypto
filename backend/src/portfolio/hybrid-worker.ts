@@ -9,6 +9,7 @@ import {
   formatHybridBreakerNotice,
   formatHybridStopNotice,
   formatHybridPositionClosedNotice,
+  formatHybridPartialTpNotice,
   formatHybridRatchetNotice,
   formatHybridRebalanceNotice,
   formatHybridCashFlowNotice,
@@ -41,6 +42,7 @@ import {
   ceilPriceToTickSize,
   computeChandelierStop,
   computeEmaSeries,
+  computePartialTakeProfitPlan,
   computeRiskParityOrderUsd,
   computeTurtleIndicators,
   computeTurtleInitialSlPct,
@@ -109,6 +111,7 @@ export interface HybridLiveState {
       atr14Pct?: number;
       ratchetTier?: RatchetTier;
       entryTime?: number;
+      partialTpDone?: boolean;
     }
   >;
   btcGridLevels: Array<{ entryPrice: number; qty: number; tpPrice: number }>;
@@ -708,6 +711,7 @@ export class HybridLiveWorker {
   private lastScanBucket4h = '';
   private nativeStops = new Set<string>();
   private stopRetryAt = new Map<string, number>();
+  private partialTpRetryAt = new Map<string, number>();
   private daysSinceRebalance = 0;
   private lastRebalanceUtcDay = '';
   private momentumRetryAt = 0;
@@ -732,6 +736,7 @@ export class HybridLiveWorker {
       atr14Pct: number;
       tier: RatchetTier;
       entryTime: number;
+      partialTpDone: boolean;
     }
   >();
   public sameDaySlCooldown = new Map<string, string>();
@@ -1035,6 +1040,7 @@ export class HybridLiveWorker {
               atr14Pct: pos.atr14Pct || 0.06,
               tier: pos.ratchetTier || 'initial',
               entryTime: pos.entryTime || Date.now(),
+              partialTpDone: pos.partialTpDone === true,
             });
           }
         }
@@ -1155,6 +1161,7 @@ export class HybridLiveWorker {
     });
     await this.cancelSymbolStops(symbol);
     this.ratchetState.delete(symbol);
+    this.partialTpRetryAt.delete(symbol);
     this.activeTrackedPositions.delete(symbol);
     if (setCooldown && symbol !== 'BTCUSDT') {
       this.sameDaySlCooldown.set(symbol, new Date(Date.now() + TURTLE_COOLDOWN_MS).toISOString());
@@ -1276,7 +1283,19 @@ export class HybridLiveWorker {
               (o.algoStatus === 'NEW' || !o.algoStatus)
           );
           if (activeStop) {
-            this.nativeStops.add(p.symbol);
+            const filter = this.exchangeFilters[p.symbol];
+            const stopQty = parseFloat(String((activeStop as { origQty?: string; quantity?: string }).origQty ?? (activeStop as { origQty?: string; quantity?: string }).quantity ?? '0'));
+            if (filter && Number.isFinite(stopQty) && stopQty > 0 && Math.abs(stopQty - Math.abs(qty)) > filter.stepSize * 1.5) {
+              console.warn(`[HybridLiveWorker] [CrossReconciliation] ${p.symbol} STOP_MARKET qty (${stopQty}) differs from position (${Math.abs(qty)}). Syncing...`);
+              const ent = parseFloat(p.entryPrice);
+              const tickSize = filter.tickSize ?? 0;
+              const defaultSl = qty > 0 ? floorPriceToTick(ent * (1.0 - MOMENTUM_SL_PCT), tickSize) : ceilPriceToTick(ent * (1.0 + MOMENTUM_SL_PCT), tickSize);
+              const slPrice = this.ratchetState.get(p.symbol)?.currentSl ?? defaultSl;
+              await this.replaceNativeStopLoss(p.symbol, qty, slPrice);
+              discrepancyFound = true;
+            } else {
+              this.nativeStops.add(p.symbol);
+            }
           } else {
             console.warn(`[HybridLiveWorker] [CrossReconciliation] Active ${qty > 0 ? 'LONG' : 'SHORT'} ${p.symbol} missing venue STOP_MARKET! Re-placing...`);
             this.nativeStops.delete(p.symbol);
@@ -1462,6 +1481,7 @@ export class HybridLiveWorker {
         atr14Pct: candidate.atr14Pct,
         tier: 'initial',
         entryTime: Date.now(),
+        partialTpDone: false,
       });
       this.nativeStops.delete(sym);
       await this.syncNativeStopLoss(sym, signedQty, slPrice);
@@ -1901,15 +1921,14 @@ export class HybridLiveWorker {
     const posMap: HybridLiveState['positions'] = {};
     const alerts: Array<{ key: string; text: string }> = [];
 
-    // 4. Symmetric 3s Chandelier Trailing & Venue SL Monitoring for BOTH LONG and SHORT
+    // 4. Symmetric 3s Chandelier Trailing, 50% Partial TP @ +18%, & Venue SL Monitoring
     for (const p of latestActivePositions) {
-      const qty = parseFloat(p.positionAmt);
+      let qty = parseFloat(p.positionAmt);
       if (Math.abs(qty) === 0) continue;
       const side: TurtleSide = qty > 0 ? 'LONG' : 'SHORT';
       const entry = parseFloat(p.entryPrice);
       const mark = parseFloat(p.markPrice || p.entryPrice);
-      const unrl = (mark - entry) * qty;
-      totalUnrealizedPnl += unrl;
+      let unrl = (mark - entry) * qty;
 
       const tickSize = this.exchangeFilters[p.symbol]?.tickSize ?? 0;
       let slPrice =
@@ -1921,6 +1940,7 @@ export class HybridLiveWorker {
       let positionSlPct: number | undefined;
       let extremePrice = mark;
       let atr14Pct = 0.06;
+      let partialTpDone = false;
 
       if (p.symbol !== 'BTCUSDT') {
         const currentRet = side === 'LONG' ? (mark - entry) / entry : (entry - mark) / entry;
@@ -1944,6 +1964,7 @@ export class HybridLiveWorker {
             atr14Pct: symAtr,
             tier: 'initial',
             entryTime: Date.now(),
+            partialTpDone: false,
           };
           this.ratchetState.set(p.symbol, rState);
         } else {
@@ -1951,6 +1972,72 @@ export class HybridLiveWorker {
           rState.maxRet = Math.max(rState.maxRet, currentRet);
           if (freshInd && freshInd.atr14Pct > 0) {
             rState.atr14Pct = freshInd.atr14Pct;
+          }
+        }
+
+        let didPartialTpThisTick = false;
+        const filter = this.exchangeFilters[p.symbol];
+        const retryPartialAt = this.partialTpRetryAt.get(p.symbol) ?? 0;
+        const notAtStopYet = side === 'LONG' ? mark > rState.currentSl : mark < rState.currentSl;
+        if (!this.breakerLatched && !rState.partialTpDone && filter && notAtStopYet && Date.now() >= retryPartialAt) {
+          const tpPlan = computePartialTakeProfitPlan({
+            side,
+            signedQty: qty,
+            entryPrice: entry,
+            markPrice: mark,
+            partialTpDone: rState.partialTpDone,
+            stepSize: filter.stepSize,
+            minQty: filter.minQty,
+            minNotional: filter.minNotional,
+          });
+          if (tpPlan.shouldExecute) {
+            try {
+              const closeQtyStr = formatToStep(tpPlan.closeAbsQty, filter.stepSize);
+              await this.broker.submitMarketOrder({
+                symbol: p.symbol,
+                side: tpPlan.closeSide,
+                quantity: closeQtyStr,
+                clientOrderId: `ptp_${p.symbol.toLowerCase()}_${Date.now()}`.slice(0, 36),
+                positionSide: 'BOTH',
+                reduceOnly: true,
+              });
+              rState.partialTpDone = true;
+              this.partialTpRetryAt.delete(p.symbol);
+              qty = tpPlan.residualSignedQty;
+              unrl = (mark - entry) * qty;
+              didPartialTpThisTick = true;
+              console.log(
+                `[HybridLiveWorker] [PartialTP 50%@+18%] Closed ${closeQtyStr} ${p.symbol} (${side}) @ ${mark.toFixed(6)} (+${(tpPlan.currentRet * 100).toFixed(1)}%), remaining=${tpPlan.residualAbsQty}, estPnl=+${tpPlan.estimatedRealizedPnlUsd.toFixed(2)} USDT`
+              );
+              const postTpCh = computeChandelierStop({
+                side,
+                entryPrice: entry,
+                extremePrice: rState.extremePrice,
+                currentSl: rState.currentSl,
+                maxRet: rState.maxRet,
+                atr14Pct: rState.atr14Pct,
+                tickSize,
+                partialTpDone: true,
+              });
+              const noticeSl = postTpCh.shouldUpdate ? postTpCh.targetSl : rState.currentSl;
+              alerts.push({
+                key: `partial_tp:${p.symbol}:${rState.entryTime}`,
+                text: formatHybridPartialTpNotice({
+                  symbol: p.symbol,
+                  side,
+                  closedQty: tpPlan.closeAbsQty,
+                  residualQty: tpPlan.residualAbsQty,
+                  entryPrice: entry,
+                  markPrice: mark,
+                  returnPct: tpPlan.currentRet * 100.0,
+                  realizedPnlUsd: tpPlan.estimatedRealizedPnlUsd,
+                  residualSlPrice: noticeSl,
+                }),
+              });
+            } catch (err) {
+              this.partialTpRetryAt.set(p.symbol, Date.now() + 60_000);
+              console.warn(`[HybridLiveWorker] Partial TP failed for ${p.symbol}:`, err instanceof Error ? err.message : err);
+            }
           }
         }
 
@@ -1962,6 +2049,7 @@ export class HybridLiveWorker {
           maxRet: rState.maxRet,
           atr14Pct: rState.atr14Pct,
           tickSize,
+          partialTpDone: rState.partialTpDone,
         });
 
         if (ch.shouldUpdate) {
@@ -1975,7 +2063,7 @@ export class HybridLiveWorker {
           if (!this.breakerLatched) {
             const replaced = await this.replaceNativeStopLoss(p.symbol, qty, ch.targetSl);
             if (!replaced) this.nativeStops.delete(p.symbol);
-            if (ch.tier !== 'initial') {
+            if (ch.tier !== 'initial' && !didPartialTpThisTick) {
               alerts.push({
                 key: `chandelier:${p.symbol}:${ch.tier}:${rState.entryTime}`,
                 text: formatHybridRatchetNotice({
@@ -1989,6 +2077,10 @@ export class HybridLiveWorker {
               });
             }
           }
+        } else if (didPartialTpThisTick && !this.breakerLatched) {
+          // Shrink Binance native STOP_MARKET quantity to match remaining 50% slice immediately
+          const replaced = await this.replaceNativeStopLoss(p.symbol, qty, rState.currentSl);
+          if (!replaced) this.nativeStops.delete(p.symbol);
         }
 
         slPrice = rState.currentSl;
@@ -1997,7 +2089,10 @@ export class HybridLiveWorker {
         positionSlPct = rState.initialSlPct;
         extremePrice = rState.extremePrice;
         atr14Pct = rState.atr14Pct;
+        partialTpDone = rState.partialTpDone;
       }
+
+      totalUnrealizedPnl += unrl;
 
       posMap[p.symbol] = {
         symbol: p.symbol,
@@ -2013,6 +2108,7 @@ export class HybridLiveWorker {
         atr14Pct,
         ratchetTier,
         entryTime: p.symbol !== 'BTCUSDT' ? this.ratchetState.get(p.symbol)?.entryTime : undefined,
+        partialTpDone,
       };
 
       if (!this.breakerLatched) {
@@ -2047,7 +2143,8 @@ export class HybridLiveWorker {
     this.activeTrackedPositions.clear();
     for (const p of latestActivePositions) {
       if (p.symbol === 'BTCUSDT' || closedThisTick.has(p.symbol)) continue;
-      const q = parseFloat(p.positionAmt);
+      const rawQ = parseFloat(p.positionAmt);
+      const q = posMap[p.symbol]?.qty ?? rawQ;
       if (Math.abs(q) > 0) {
         const side: TurtleSide = q > 0 ? 'LONG' : 'SHORT';
         const ent = parseFloat(p.entryPrice);
