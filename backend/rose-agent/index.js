@@ -26,6 +26,14 @@ const { sendTelegramMessage, formatRoseAnalysisNotice } = require('./lib/telegra
 const BRAIN_DIR = path.join(ROOT, 'data', 'rose-brain');
 const SESSION_FILE = path.join(BRAIN_DIR, '.rose.session');
 
+function withTimeout(promise, ms, label) {
+  let timerId;
+  const timeout = new Promise((_, reject) => {
+    timerId = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timerId));
+}
+
 async function resolveSourceEntity(client, sourceChat) {
   const dialogs = await client.getDialogs({ limit: 100 });
   if (/^-?\d+$/.test(sourceChat)) {
@@ -63,7 +71,7 @@ async function persistRawMessage(client, m, sourceLabel, sourceId) {
   let mediaFile = null;
   if (m.media && m.photo) {
     try {
-      const buf = await client.downloadMedia(m, {});
+      const buf = await withTimeout(client.downloadMedia(m, {}), 25_000, `downloadMedia #${m.id}`);
       if (buf && Buffer.isBuffer(buf)) {
         fs.writeFileSync(jpgPath, buf);
         mediaFile = jpgPath;
@@ -110,7 +118,7 @@ async function resolveParentMessage(client, entity, sourceLabel, sourceId, reply
     return cached;
   }
   try {
-    const [parent] = await client.getMessages(entity, { ids: [replyToMsgId] });
+    const [parent] = await withTimeout(client.getMessages(entity, { ids: [replyToMsgId] }), 20_000, `getParent #${replyToMsgId}`);
     if (parent) {
       return await persistRawMessage(client, parent, sourceLabel, sourceId);
     }
@@ -178,6 +186,7 @@ async function main() {
   const apiHash = (process.env.ROSE_TELEGRAM_API_HASH || '').trim();
   const sourceChat = (process.env.ROSE_SOURCE_CHAT || '-1001127985395').trim();
   const backfillOnly = process.argv.includes('--backfill-only');
+  const catchupNotify = process.argv.includes('--catchup-notify');
 
   if (!fs.existsSync(SESSION_FILE)) {
     console.error('[RoseAgent] Missing .rose.session. Authenticate first.');
@@ -186,7 +195,9 @@ async function main() {
 
   const sessionStr = fs.readFileSync(SESSION_FILE, 'utf8').trim();
   const client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash, {
-    connectionRetries: 5,
+    connectionRetries: 20,
+    autoReconnect: true,
+    timeout: 20,
   });
 
   await client.connect();
@@ -197,11 +208,11 @@ async function main() {
 
   console.log(`[RoseAgent] Connected read-only to "${sourceLabel}" (id=${sourceId})`);
 
-  // Silent initial backfill on startup (only unprocessed messages from last 10, no Telegram spam)
-  const initialMsgs = await client.getMessages(entity, { limit: 10 });
+  // Silent initial backfill on startup (unless --catchup-notify explicitly requested)
+  const initialMsgs = await withTimeout(client.getMessages(entity, { limit: 10 }), 20_000, 'initial getMessages');
   for (const m of initialMsgs.reverse()) {
     try {
-      await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: false });
+      await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: catchupNotify });
     } catch (err) {
       console.error(`[RoseAgent] Backfill error on #${m.id}:`, err.message);
     }
@@ -234,18 +245,36 @@ async function main() {
     enqueue(() => processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: true }));
   }, new NewMessage({}));
 
-  // 5-minute safety catch-up poll + Shadow outcome grader
+  // 2-minute safety catch-up poll + Shadow outcome grader + hung-socket watchdog
+  let lastPollOkAt = Date.now();
+  let pollQueued = false;
   const timer = setInterval(() => {
+    if (Date.now() - lastPollOkAt > 10 * 60_000) {
+      console.error('[RoseAgent] Watchdog: no healthy Telegram poll for >10m — exiting for PM2 restart.');
+      process.exit(1);
+    }
+    if (pollQueued) return;
+    pollQueued = true;
     enqueue(async () => {
-      const recent = await client.getMessages(entity, { limit: 5 });
-      for (const m of recent.reverse()) {
-        await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: true });
+      try {
+        if (!client.connected) {
+          await withTimeout(client.connect(), 15_000, 'reconnect');
+        }
+        const recent = await withTimeout(client.getMessages(entity, { limit: 5 }), 20_000, 'poll getMessages');
+        for (const m of recent.reverse()) {
+          await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: true });
+        }
+        const ledger = loadLedger();
+        const changed = await gradeActiveSignals(ledger, (closedSig) => recordOutcomeToWiki(closedSig, ledger));
+        if (changed) saveLedger(ledger);
+        lastPollOkAt = Date.now();
+      } catch (err) {
+        console.warn('[RoseAgent] Poll error:', err instanceof Error ? err.message : err);
+      } finally {
+        pollQueued = false;
       }
-      const ledger = loadLedger();
-      const changed = await gradeActiveSignals(ledger, (closedSig) => recordOutcomeToWiki(closedSig, ledger));
-      if (changed) saveLedger(ledger);
     });
-  }, 5 * 60_000);
+  }, 2 * 60_000);
 
   const shutdown = async () => {
     clearInterval(timer);

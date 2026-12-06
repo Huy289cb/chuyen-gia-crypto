@@ -55,9 +55,9 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
 
   const alignLabel =
     crossCheck.alignment === 'THUAN_PHA_TURTLE'
-      ? '✅ Thuận pha Turtle v2.1.0'
+      ? '✅ Thuận pha Turtle v2.1.1'
       : crossCheck.alignment === 'NGUOC_PHA_TURTLE'
-      ? '⚠️ Ngược pha Turtle v2.1.0'
+      ? '⚠️ Ngược pha Turtle v2.1.1'
       : 'ℹ️ Tham khảo / Trung tính';
 
   const rawSnippet = (msg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);

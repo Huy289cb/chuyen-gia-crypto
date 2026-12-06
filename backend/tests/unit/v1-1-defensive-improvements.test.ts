@@ -50,7 +50,7 @@ function makeDailyCandles(
 
 describe('v2.1.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', () => {
   it('defines calibrated v2.1.0 constants and safety thresholds', () => {
-    expect(OFFICIAL_RELEASE_VERSION).toBe('v2.1.0');
+    expect(OFFICIAL_RELEASE_VERSION).toBe('v2.1.1');
     expect(PROFIT_LOCK_COOLDOWN_MS).toBe(24 * 3_600_000);
     expect(FALLING_KNIFE_24H_FLOOR_PCT).toBe(-0.15);
     expect(BTC_MACRO_BEAR_GATE_PCT).toBe(-0.10);

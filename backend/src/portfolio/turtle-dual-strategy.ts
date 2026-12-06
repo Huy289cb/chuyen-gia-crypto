@@ -1,5 +1,5 @@
 /**
- * Production Strategy Engine v2.1.0: O2+O3_R3.5% @4h (Turtle15 Dual L/S)
+ * Production Strategy Engine v2.1.1: O2+O3_R3.5% @4h + Partial TP 50%@+18% (Turtle15 Dual L/S)
  * ========================================================================
  * Deep-audit verified (verify-v21-candb-audit.py) across 2,430d (2020-2026: $9,563.8 Comp from $92.37,
  * MDD 51.7%), untouched OOS (2024-2026: +104.5u PF 1.39, NoTop3 +5.5u), 1,500d ($459.7 Comp, 2x NB $316.6),

@@ -8,7 +8,7 @@ import type { HybridLiveState } from './hybrid-worker';
 import { handleHybridAgyCommand } from '../services/telegram/agy-chat.service';
 import { downloadTelegramPhoto } from '../services/telegram/telegram-client';
 
-export const OFFICIAL_RELEASE_VERSION = 'v2.1.0';
+export const OFFICIAL_RELEASE_VERSION = 'v2.1.1';
 
 const agent = new https.Agent({ family: 4, keepAlive: true });
 
