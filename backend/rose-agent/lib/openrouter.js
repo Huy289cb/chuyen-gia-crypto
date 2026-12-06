@@ -203,18 +203,20 @@ async function extractRoseWithVision({ msg, parentMsg, wikiContext, jevResult })
     '   - `primarySymbol` phải viết ngắn gọn chuẩn ticker gốc (VD: "BTC", "ETH", "ZEC", "FIGHT", "BLESS", KHÔNG kèm USD/USDT nếu là kèo 1 coin).',
     '   - KHÔNG BỊA GIÁ/MÃ COIN: Chỉ điền `entryRef`/`targetLow`/`targetHigh` nếu nhìn thấy rõ con số trên ảnh chart/bảng thực tế; KHÔNG điền giá trị vốn hóa (Market Cap như 320M$) vào `entryRef`. Nếu là tin reply chỉ có chữ bâng quơ (không có ảnh kèm theo và không tìm thấy bài gốc) => KHÔNG được suy đoán mã coin hay bịa giá từ Wiki/trí nhớ sẵn có.',
     '2. KIỂM TRA ĐẢO TRỤC Y & THANG LOG:',
-    '   - Đọc các con số trên trục Y bên phải từ TRÊN xuống DƯỚI:',
-    '     + Nếu số TĂNG DẦN từ trên xuống dưới (VD: 5,350 ở trên cùng -> 140,000 ở dưới đáy) hoặc caption ghi "Rotate your screen" => `axisOrientation = "inverted"`.',
-    '     + CẢNH BÁO QUAN TRỌNG CHO CHART ĐẢO NGƯỢC (`inverted`): Mọi chuyển động đi LÊN TRÊN màn hình là GIÁ ĐANG GIẢM SÂU VỀ PHÍA 0 (BEARISH — thủng hỗ trợ hướng về các con số nhỏ hơn ở nửa trên ảnh)! Đọc nến từ TRÁI sang PHẢI: nếu cụm nến mới nhất bên phải đang đi LÊN về phía số nhỏ hơn (VD từ 110,000 lên sát 49,571 trên trục) và chọc qua đường trendline => giá thực tế ĐÃ RƠI THỦNG HỖ TRỢ (BEARISH), tuyệt đối KHÔNG gọi là phá kháng cự hay BULLISH.',
+    '   - So sánh GIÁ TRỊ SỐ TRÊN CÙNG và SỐ DƯỚI CÙNG trên trục Y của riêng khung nến giá (bỏ qua khung phụ OI/Volume bên dưới):',
+    '     + CHỈ ĐƯỢC đặt `axisOrientation = "inverted"` KHI VÀ CHỈ KHI số trên cùng NHỎ HƠN HẲN số dưới cùng (VD: trên cùng=5,350 < dưới cùng=140,000) hoặc caption ghi "Rotate your screen".',
+    '     + Nếu số trên cùng LỚN HƠN số dưới cùng (VD: trên=76,000 > dưới=37,850, hay trên=156,000 > dưới=25,650) => BẮT BUỘC đặt `axisOrientation = "normal"`, TUYỆT ĐỐI không được suy đoán là trục đảo ngược!',
+    '     + CẢNH BÁO CHO CHART ĐẢO NGƯỢC THẬT (`inverted`): Mọi chuyển động đi LÊN TRÊN màn hình là GIÁ ĐANG GIẢM SÂU VỀ PHÍA 0 (BEARISH — thủng hỗ trợ hướng về các con số nhỏ hơn ở nửa trên ảnh)! Đọc nến từ TRÁI sang PHẢI: nếu cụm nến mới nhất bên phải đang đi LÊN về phía số nhỏ hơn (VD từ 110,000 lên sát 49,571 trên trục) và chọc qua đường trendline => giá thực tế ĐÃ RƠI THỦNG HỖ TRỢ (BEARISH), tuyệt đối KHÔNG gọi là phá kháng cự hay BULLISH.',
     '     + Nếu trục Y theo thang Log (khoảng cách từ 1,400 xuống 400 trông nhỏ nhưng giá trị giảm sâu ~70%), phải đọc đúng giá trị số thực trên trục Y.',
-    '3. QUÉT TOÀN BỘ VÙNG VẼ TAY TỪ TRÊN XUỐNG DƯỚI (`drawnZones`):',
+    '3. QUÉT TOÀN BỘ VÙNG VẼ TAY & ĐỊNH VỊ CÂY NẾN HIỆN TẠI (`drawnZones`):',
     '   - Liệt kê TẤT CẢ hộp chữ nhật tô màu (hồng/đỏ/xanh/vàng), đường xu hướng/tam giác, các chấm tròn, và mũi tên vẽ tay ở MỌI CAO ĐỘ từ đỉnh ảnh xuống tận đáy trục Y.',
     '   - TUYỆT ĐỐI KHÔNG dừng lại ở vùng giá gần giá hiện tại nhất! Nếu giá hiện tại đã đâm thủng xuống dưới một hộp hồng phía trên (`broken_resistance`), PHẢI nhìn xuống phía dưới trục Y xem có hộp mục tiêu/hỗ trợ thứ hai nào nằm sâu bên dưới hay không (VD hộp hồng quanh 380–440 USD hoặc 40,700–43,200).',
+    '   - ĐƯỜNG VẼ NHIỀU NHỊP (CHỮ U / CHỮ V / NEXT PHASE) KHI CÓ ẢNH MỚI: Luôn neo vào vị trí CÂY NẾN CUỐI CÙNG BÊN PHẢI (`entryRef`) trên Ảnh 1! Nhánh đường vẽ nằm bên trái/phía trước hoặc mức giá mà nến thực tế ĐÃ CHẠM TỚI là NHỊP QUÁ KHỨ ĐÃ HOÀN THÀNH. Hướng `bias` và `targetLow`/`targetHigh` HIỆN TẠI PHẢI bám theo ĐOẠN MŨI TÊN KẾ TIẾP đi từ giá hiện tại hướng về bên phải! (VD: bài gốc 23/11 vẽ chữ U từ 61k xuống 40k rồi bật lên; nay Ảnh 1 cho thấy giá đã giảm thật về 44k ngay đáy chữ U và đoạn mũi tên tiếp theo đang vòng LÊN vùng ~60k kèm caption "next phase" => `bias` MỚI PHẢI LÀ `BULLISH`, target `[58000, 61500]`, KHÔNG lặp lại kèo `BEARISH 40k` trong Wiki cũ!).',
     '4. QUY TẮC GÁN `targetLow`, `targetHigh`, `supportOrInvalidation`:',
     '   - Nếu `bias === "BEARISH"` và trên chart có mũi tên hướng xuống hoặc hộp hỗ trợ/mục tiêu nằm BÊN DƯỚI giá hiện tại (hoặc trong bài gốc được reply): `targetLow` và `targetHigh` PHẢI là vùng ĐÍCH HƯỚNG TỚI bên dưới (nơi mũi tên chỉ tới hoặc hộp dưới cùng; với chart đảo ngược thì vùng số nhỏ hơn ở nửa trên ảnh), KHÔNG lấy hộp kháng cự đã thủng ở phía trên! Đưa vùng đã bị thủng/mức vô hiệu kịch bản vào `supportOrInvalidation`.',
     '   - Nếu `bias === "BULLISH"`: `targetLow` / `targetHigh` là vùng ĐÍCH PHÍA TRÊN mũi tên/hộp hướng tới; `supportOrInvalidation` là vùng hỗ trợ bên dưới.',
     '5. PHÂN LOẠI `kind`:',
-    '   - `"directional_call"`: Có nhận định xu hướng rõ ràng cho 1 coin cụ thể (`BTC`, `ETH`, `ZEC`...) dựa trên chart/setup/bảng OI (kể cả khi caption để trống nhưng ảnh vẽ mũi tên/mô hình rõ ràng, HOẶC là tin reply có kèm một CHART MỚI vẽ breakdown/breakout/mục tiêu mới rõ ràng như "Broken-down Nightmare days ahead #ETH").',
+    '   - `"directional_call"`: Có nhận định xu hướng rõ ràng cho 1 coin cụ thể (`BTC`, `ETH`, `ZEC`, `BLESS`...) dựa trên chart/setup/bảng OI (kể cả khi caption để trống nhưng ảnh vẽ mũi tên/mô hình rõ ràng, HOẶC là tin reply có kèm một CHART MỚI đánh dấu nhịp tiếp theo / breakdown / breakout mới như "Broken-down Nightmare days ahead #ETH" hoặc "Be ready for next phase ?").',
     '   - `"market_snapshot"`: Ảnh bảng giá nhiều coin ("Bloodbath weekend", bảng Volume 24h) hoặc nhận định nhiều coin chung chung không nhắm 1 kèo riêng lẻ.',
     '   - `"thread_update"`: Tin reply cập nhật ngắn KHÔNG kèm chart mới đầy đủ setup, hoặc chỉ là emoji (`🤔🤔🤔`), `alright`, khoe lãi/vốn hóa (`+70%`, `x7`, `new ATH 320M$ Mc`) nhắc lại kịch bản gốc (khi có bài gốc đi kèm thì giữ đúng `primarySymbol`, `bias`, `targetLow/targetHigh` của kịch bản gốc; nếu thiếu bài gốc thì để `isMarketRelevant: false` hoặc `primarySymbol: null`).',
     '   - `"commentary"`: Tin tức bên lề, meme, bình luận KOL (VD: tweet Elon Musk, quảng cáo chung chung) không phải tín hiệu phân tích kỹ thuật.',
@@ -262,10 +264,12 @@ async function extractRoseWithVision({ msg, parentMsg, wikiContext, jevResult })
   const contentParts = [{ type: 'text', text: promptText.join('\n') }];
   const curImg = encodeImageDataUrl(msg.mediaFile);
   if (curImg) {
+    contentParts.push({ type: 'text', text: '[ẢNH 1 — ẢNH CỦA TIN NHẮN HIỆN TẠI MỚI NHẤT]' });
     contentParts.push({ type: 'image_url', image_url: { url: curImg } });
   }
   const parentImg = parentMsg ? encodeImageDataUrl(parentMsg.mediaFile) : null;
   if (parentImg) {
+    contentParts.push({ type: 'text', text: '[ẢNH 2 — ẢNH BÀI GỐC CŨ TRƯỚC ĐÂY (chỉ dùng đối chiếu bối cảnh, ưu tiên vị trí nến hiện tại ở Ảnh 1)]' });
     contentParts.push({ type: 'image_url', image_url: { url: parentImg } });
   }
 
