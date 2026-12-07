@@ -71,6 +71,9 @@ function recalcStats(ledger) {
 }
 
 function saveLedger(ledger) {
+  if (Array.isArray(ledger.signals)) {
+    ledger.signals.sort((a, b) => Number(a.msgId || 0) - Number(b.msgId || 0));
+  }
   recalcStats(ledger);
   atomicWriteJson(LEDGER_PATH, ledger);
 }

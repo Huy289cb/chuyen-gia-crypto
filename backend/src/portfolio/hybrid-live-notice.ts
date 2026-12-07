@@ -573,7 +573,7 @@ export function formatRoseShadowSummary(
       '• Tiêu chuẩn tin cậy: Cần >= 30 kèo chốt & PF >= 1.30 mới xét dùng.',
     ];
 
-    const recentPrimary = primarySigs.slice(-5).reverse();
+    const recentPrimary = [...primarySigs].sort((a, b) => a.msgId - b.msgId).slice(-8).reverse();
     if (recentPrimary.length > 0) {
       lines.push('', '📌 Chi tiết các kèo chính gần nhất:');
       for (const r of recentPrimary) {

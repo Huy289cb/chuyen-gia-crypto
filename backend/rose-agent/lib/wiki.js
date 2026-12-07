@@ -146,6 +146,8 @@ function rebuildRoseSourcePage(ledger) {
     for (const r of recent) {
       const outcomeStr = r.status === 'CLOSED'
         ? `Closed (${r.closeReason}: ${r.netPnlPct >= 0 ? '+' : ''}${Number(r.netPnlPct || 0).toFixed(2)}%)`
+        : r.status === 'FOLLOW_UP' || r.isFollowUp
+        ? `Follow-up (#${r.parentSignalMsgId || '?'}, Entry ${r.entryPrice})`
         : `Active (Entry ${r.entryPrice})`;
       lines.push(`- [${(r.createdAt || '').slice(0, 10)}] [[coins/${normalizeSymbolShort(r.symbol)}]] ${r.bias} — ${outcomeStr} | ${r.summaryVi || ''}`);
     }
@@ -154,13 +156,15 @@ function rebuildRoseSourcePage(ledger) {
   atomicWrite(path.join(SOURCES_DIR, 'rose.md'), lines.join('\n') + '\n');
 }
 
+const NON_CRYPTO_NOISE = new Set(['USD', 'USDT', 'USDC', 'TSLA', 'SPY', 'QQQ', 'NVDA']);
+
 function recordAnalysisToWiki({ msg, parentMsg, extraction, crossCheck, ledger }) {
   const targets = [];
   const primary = normalizeSymbolShort(extraction.primarySymbol);
-  if (primary) targets.push(primary);
+  if (primary && !NON_CRYPTO_NOISE.has(primary)) targets.push(primary);
   for (const s of extraction.symbols || []) {
     const shortS = normalizeSymbolShort(s);
-    if (shortS && !targets.includes(shortS)) targets.push(shortS);
+    if (shortS && !NON_CRYPTO_NOISE.has(shortS) && !targets.includes(shortS)) targets.push(shortS);
   }
   if (targets.length === 0) targets.push('MARKET');
 
@@ -169,6 +173,8 @@ function recordAnalysisToWiki({ msg, parentMsg, extraction, crossCheck, ledger }
     let existing = fs.existsSync(coinPath)
       ? fs.readFileSync(coinPath, 'utf8')
       : `# ${shortSym} — Rose Second Brain Memory\n\n- Source: [[sources/rose]]\n\n## Timeline\n`;
+
+    if (existing.includes(`**#${msg.id}**`)) continue;
 
     const dateTag = (msg.dateIso || new Date().toISOString()).slice(0, 16).replace('T', ' ');
     const targetTxt =
