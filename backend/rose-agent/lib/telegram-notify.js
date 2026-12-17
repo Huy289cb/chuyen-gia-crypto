@@ -1,5 +1,10 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+
+const TELEGRAM_CAPTION_LIMIT = 1024;
+
 function getTelegramTargets() {
   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const rawChats = (process.env.TELEGRAM_CHAT_IDS || process.env.TELEGRAM_CHAT_ID || '').trim();
@@ -19,7 +24,7 @@ async function sendTelegramMessage(text) {
 
   for (const chatId of chatIds) {
     let sent = false;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: 'POST',
@@ -29,18 +34,19 @@ async function sendTelegramMessage(text) {
             text: trimmed,
             disable_web_page_preview: true,
           }),
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(12_000),
         });
         const data = await res.json();
         if (data?.ok) {
           sent = true;
           break;
         }
+        console.warn(`[RoseTelegramNotify] Non-ok response for ${chatId}:`, JSON.stringify(data).slice(0, 160));
       } catch (err) {
-        if (attempt === 2) {
+        if (attempt === 3) {
           console.error(`[RoseTelegramNotify] Send failed to ${chatId}:`, err.message);
         } else {
-          await new Promise((r) => setTimeout(r, 1500));
+          await new Promise((r) => setTimeout(r, attempt * 2500));
         }
       }
     }
@@ -49,7 +55,119 @@ async function sendTelegramMessage(text) {
   return allOk;
 }
 
-function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, addedShadow }) {
+async function sendTelegramPhoto(photoPath, caption = '') {
+  const { token, chatIds } = getTelegramTargets();
+  if (!token || chatIds.length === 0 || !photoPath || !fs.existsSync(photoPath)) return false;
+
+  let buf;
+  try {
+    buf = fs.readFileSync(photoPath);
+  } catch (err) {
+    console.error(`[RoseTelegramNotify] Failed reading photo ${photoPath}:`, err.message);
+    return false;
+  }
+
+  const safeCaption = caption && caption.length > TELEGRAM_CAPTION_LIMIT
+    ? `${caption.slice(0, TELEGRAM_CAPTION_LIMIT - 16)}\n...(xem tiếp)`
+    : caption || '';
+  const filename = path.basename(photoPath) || 'rose.jpg';
+  let allOk = true;
+
+  for (const chatId of chatIds) {
+    let sent = false;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        if (safeCaption) form.append('caption', safeCaption);
+        form.append('photo', new Blob([buf], { type: 'image/jpeg' }), filename);
+        const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(20_000),
+        });
+        const data = await res.json();
+        if (data?.ok) {
+          sent = true;
+          break;
+        }
+        console.warn(`[RoseTelegramNotify] sendPhoto non-ok for ${chatId}:`, JSON.stringify(data).slice(0, 160));
+      } catch (err) {
+        if (attempt === 3) {
+          console.error(`[RoseTelegramNotify] sendPhoto failed to ${chatId}:`, err.message);
+        } else {
+          await new Promise((r) => setTimeout(r, attempt * 2500));
+        }
+      }
+    }
+    if (!sent) allOk = false;
+  }
+  return allOk;
+}
+
+function formatRoseOriginalPost({ msg, parentMsg }) {
+  const hasOwnPhoto = Boolean(msg?.mediaFile && fs.existsSync(msg.mediaFile));
+  const hasParentPhoto = Boolean(!hasOwnPhoto && parentMsg?.mediaFile && fs.existsSync(parentMsg.mediaFile));
+  const photoFile = hasOwnPhoto ? msg.mediaFile : hasParentPhoto ? parentMsg.mediaFile : null;
+
+  const headerParts = [`🌹 [TIN GỐC ROSE] #${msg.id}`];
+  if (parentMsg?.id) headerParts.push(`(Reply #${parentMsg.id})`);
+  if (hasParentPhoto) headerParts.push('🖼️ Ảnh bài gốc');
+  const header = headerParts.join(' ');
+
+  const rawBody = String(msg?.text || '').trim();
+  const lines = [header];
+  if (rawBody) {
+    lines.push(rawBody);
+  } else if (photoFile) {
+    lines.push('(Chỉ có hình ảnh, không kèm chữ)');
+  }
+
+  if (parentMsg?.id) {
+    const parentBody = String(parentMsg.text || '').trim();
+    if (parentBody) {
+      const clipped = parentBody.length > 360 ? `${parentBody.slice(0, 360)}...` : parentBody;
+      lines.push('', `↩️ Bài gốc #${parentMsg.id}:`, clipped);
+    }
+  }
+
+  const fullText = lines.join('\n');
+  const captionFits = fullText.length <= TELEGRAM_CAPTION_LIMIT;
+  return {
+    photoFile,
+    hasOwnPhoto,
+    hasParentPhoto,
+    header,
+    fullText,
+    captionFits,
+  };
+}
+
+async function sendRoseOriginalPost({ msg, parentMsg }, deps = {}) {
+  const sendPhotoFn = deps.sendPhotoFn || sendTelegramPhoto;
+  const sendMessageFn = deps.sendMessageFn || sendTelegramMessage;
+  const formatted = formatRoseOriginalPost({ msg, parentMsg });
+
+  if (!formatted.photoFile) {
+    if (!String(msg?.text || '').trim()) return false;
+    return sendMessageFn(formatted.fullText);
+  }
+
+  if (formatted.captionFits) {
+    const ok = await sendPhotoFn(formatted.photoFile, formatted.fullText);
+    if (!ok && formatted.fullText) {
+      return sendMessageFn(formatted.fullText);
+    }
+    return ok;
+  }
+
+  // Long message (>1024 Telegram photo caption limit): send photo + header first, then full original text
+  const photoOk = await sendPhotoFn(formatted.photoFile, `${formatted.header}\n(Toàn bộ nội dung gốc ở tin nhắn ngay bên dưới)`);
+  const textOk = await sendMessageFn(formatted.fullText);
+  return photoOk && textOk;
+}
+
+function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, addedShadow, skipRawSnippet = false }) {
   const biasIcon =
     extraction.bias === 'BULLISH' ? '🟢 TĂNG (BULLISH)' : extraction.bias === 'BEARISH' ? '🔴 GIẢM (BEARISH)' : '🟡 TRUNG TÍNH';
 
@@ -74,7 +192,7 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
   const invTag = extraction.axisOrientation === 'inverted' ? ' · 🔄 Trục đảo ngược' : '';
   const lines = [
     `🌹 [ROSE PHÂN TÍCH] Tin mới #${msg.id}${parentMsg ? ` (Reply #${parentMsg.id})` : ''}${msg.hasPhoto ? ' 🖼️' : ''}`,
-    ...(rawSnippet ? [`• Nội dung gốc: "${rawSnippet}"`] : []),
+    ...(!skipRawSnippet && rawSnippet ? [`• Nội dung gốc: "${rawSnippet}"`] : []),
     `• Tín hiệu: ${crossCheck.resolvedSymbol || extraction.primarySymbol || 'Toàn thị trường / Bình luận'}${tfTag} · ${biasIcon}${domNote}${invTag}`,
     `• Tóm tắt: ${extraction.summaryVi || '(Không có mô tả)'}`,
   ];
@@ -102,9 +220,26 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
   if (addedShadow) {
     const lagStr = addedShadow.chartLagPct !== null ? ` · Lệch ảnh ${addedShadow.chartLagPct >= 0 ? '+' : ''}${addedShadow.chartLagPct}%` : '';
     if (addedShadow.isFollowUp) {
-      lines.push(`• 📝 Bài lặp lại cùng sóng trong 24h (nhắc lại kèo #${addedShadow.parentSignalMsgId}${lagStr}, không đếm trùng Win Rate)`);
+      const enrichStr = addedShadow.enrichedParent ? ' · đã cập nhật TP/SL cho kèo gốc' : '';
+      lines.push(`• 📝 Bài lặp lại cùng sóng trong 24h (nhắc lại kèo #${addedShadow.parentSignalMsgId}${lagStr}${enrichStr}, không đếm trùng Win Rate)`);
     } else {
-      lines.push(`• 📝 Đã ghi sổ Shadow (Entry ${addedShadow.entryPrice}${lagStr} · SL giả lập -10%) & cập nhật Wiki · Gõ /rose xem bảng điểm`);
+      const modeTag =
+        addedShadow.horizon === 'LONG_TERM'
+          ? `🏔️ Giấy Dài hạn ${addedShadow.horizonDays || 90}d · SL đáy -${addedShadow.simSlPct || 25}%`
+          : `⚡ Giấy Ngắn hạn ${addedShadow.horizonDays || 7}d · SL -${addedShadow.simSlPct || 10}%`;
+      const pbTag = addedShadow.pullback?.limitPrice
+        ? ` | 👀 Cách B Limit -8% tại ${addedShadow.pullback.limitPrice} (BE20 +20%➔+2%)`
+        : '';
+      const selQualified =
+        addedShadow.bias === 'BEARISH' ||
+        (addedShadow.bias === 'BULLISH' &&
+          addedShadow.alignment === 'THUAN_PHA_TURTLE' &&
+          addedShadow.horizon === 'LONG_TERM');
+      const selTag = selQualified
+        ? '🏆 ĐẠT CHUẨN Cách C (Chọn lọc)'
+        : '🚫 Cách C LỌC BỎ (Ngược pha BTC / ngắn hạn)';
+      lines.push(`• ${selTag}`);
+      lines.push(`• 📝 Đã ghi sổ Shadow (Entry ${addedShadow.entryPrice}${lagStr} · ${modeTag}${pbTag}) & cập nhật Wiki · Gõ /rose xem bảng điểm`);
     }
   } else if (extraction.isMarketRelevant) {
     lines.push('• 📝 Đã lưu Wiki (tin tổng hợp/bình luận, không tính vào kèo đơn lẻ trên /rose)');
@@ -114,7 +249,62 @@ function formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, adde
   return lines.join('\n');
 }
 
+function formatReEntryPrice(v) {
+  if (v === undefined || v === null || !Number.isFinite(Number(v))) return '?';
+  const n = Number(v);
+  if (n >= 100) return n.toFixed(1);
+  if (n >= 1) return n.toFixed(3);
+  if (n >= 0.01) return n.toFixed(5);
+  return n.toFixed(6);
+}
+
+function formatRoseReEntryNotice({ type, reEntry }) {
+  if (!reEntry) return '';
+  const sym = String(reEntry.symbol || '').replace(/USDT$/, '');
+  const dirText = reEntry.bias === 'BULLISH' ? 'LONG' : 'SHORT';
+  const gen = reEntry.reEntryGen || 1;
+  if (type === 'SPAWNED') {
+    const tgtText = reEntry.targetLow
+      ? `TP ${formatReEntryPrice(reEntry.targetLow)}${reEntry.targetHigh ? `–${formatReEntryPrice(reEntry.targetHigh)}` : ''}`
+      : 'TP mở';
+    return [
+      `🔄 [ROSE SÓNG NỐI #${gen}] ${sym} (${dirText})`,
+      `• Vừa chốt Trailing tại ${formatReEntryPrice(reEntry.trailExitRef)} (kèo gốc #${reEntry.rootMsgId})`,
+      `• Tự động đặt canh hồi -10% tại ${formatReEntryPrice(reEntry.limitPrice)} trong 14 ngày (hủy nếu bay +25% vượt ${formatReEntryPrice(reEntry.runawayCancelPrice)})`,
+      `• SL cấu trúc nếu khớp: -${reEntry.simSlPct}% (${formatReEntryPrice(reEntry.baseSlPrice)}) · ${tgtText}`,
+    ].join('\n');
+  }
+  if (type === 'FILLED') {
+    return [
+      `🎯 [KHỚP SÓNG NỐI #${gen}] ${sym} (${dirText})`,
+      `• Đã khớp Limit hồi -10% tại ${formatReEntryPrice(reEntry.entryPrice)}`,
+      `• SL giấy -${reEntry.simSlPct}% (${formatReEntryPrice(reEntry.effectiveSlPrice)}) · Trailing bật ở +50%`,
+    ].join('\n');
+  }
+  if (type === 'CLOSED') {
+    const pnl = Number(reEntry.netPnlPct || 0);
+    const icon = pnl > 0 ? '✅' : '🛑';
+    return [
+      `${icon} [CHỐT SÓNG NỐI #${gen}] ${sym} (${dirText})`,
+      `• Vào ${formatReEntryPrice(reEntry.entryPrice)} ➔ Chốt ${formatReEntryPrice(reEntry.exitPrice)} (${reEntry.closeReason})`,
+      `• Kết quả giấy ($100): ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}%`,
+    ].join('\n');
+  }
+  if (type === 'MISSED') {
+    const why = reEntry.closeReason === 'MISSED_RUNAWAY' ? 'Giá bay +25% không hồi' : 'Hết 14 ngày không về Limit';
+    return [
+      `💨 [HỦY CANH SÓNG NỐI #${gen}] ${sym} (${dirText})`,
+      `• Lý do: ${why} (Limit ${formatReEntryPrice(reEntry.limitPrice)})`,
+    ].join('\n');
+  }
+  return '';
+}
+
 module.exports = {
   sendTelegramMessage,
+  sendTelegramPhoto,
+  formatRoseOriginalPost,
+  sendRoseOriginalPost,
   formatRoseAnalysisNotice,
+  formatRoseReEntryNotice,
 };

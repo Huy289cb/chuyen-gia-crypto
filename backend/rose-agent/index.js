@@ -18,13 +18,68 @@ const {
   loadProcessedIds,
   saveProcessedIds,
   buildCrossCheck,
+  reconcileExtractionWithMarket,
   upsertShadowSignal,
   gradeActiveSignals,
 } = require('./lib/shadow');
-const { sendTelegramMessage, formatRoseAnalysisNotice } = require('./lib/telegram-notify');
+const {
+  sendTelegramMessage,
+  sendRoseOriginalPost,
+  formatRoseAnalysisNotice,
+  formatRoseReEntryNotice,
+} = require('./lib/telegram-notify');
 
 const BRAIN_DIR = path.join(ROOT, 'data', 'rose-brain');
 const SESSION_FILE = path.join(BRAIN_DIR, '.rose.session');
+const PENDING_NOTIFY_PATH = path.join(BRAIN_DIR, 'pending-notify.json');
+
+function loadPendingNotifies() {
+  if (!fs.existsSync(PENDING_NOTIFY_PATH)) return [];
+  try {
+    const arr = JSON.parse(fs.readFileSync(PENDING_NOTIFY_PATH, 'utf8'));
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingNotifies(items) {
+  fs.mkdirSync(path.dirname(PENDING_NOTIFY_PATH), { recursive: true });
+  const trimmed = (items || []).slice(-30);
+  fs.writeFileSync(PENDING_NOTIFY_PATH, JSON.stringify(trimmed, null, 2) + '\n', 'utf8');
+}
+
+function queuePendingNotify(item) {
+  const list = loadPendingNotifies();
+  list.push({ ...item, queuedAt: new Date().toISOString() });
+  savePendingNotifies(list);
+}
+
+async function flushPendingNotifies() {
+  const list = loadPendingNotifies();
+  if (list.length === 0) return;
+  const remaining = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    let ok = false;
+    try {
+      if (item.kind === 'original') {
+        ok = await sendRoseOriginalPost({ msg: item.msg, parentMsg: item.parentMsg || null });
+      } else if (item.kind === 'text' && item.text) {
+        ok = await sendTelegramMessage(item.text);
+      } else {
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      remaining.push(...list.slice(i));
+      break;
+    }
+  }
+  savePendingNotifies(remaining);
+}
 
 function withTimeout(promise, ms, label) {
   let timerId;
@@ -156,13 +211,14 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
   const wikiContext = readWikiContext(guessSymbols);
 
   const visionRes = await extractRoseWithVision({ msg, parentMsg, wikiContext, jevResult: jevRes });
-  const extraction = visionRes.parsed;
+  const rawExtraction = visionRes.parsed;
+  const ledger = loadLedger();
+  const crossCheck = await buildCrossCheck(rawExtraction, msg.dateIso);
+  const extraction = reconcileExtractionWithMarket(rawExtraction, crossCheck, { msg, parentMsg });
   console.log(
-    `[RoseAgent] #${msg.id} Vision (${visionRes.model}): rel=${extraction.isMarketRelevant}, sym=${extraction.primarySymbol}, bias=${extraction.bias}, kind=${extraction.kind}`
+    `[RoseAgent] #${msg.id} Vision (${visionRes.model}): rel=${extraction.isMarketRelevant}, sym=${extraction.primarySymbol}, bias=${extraction.bias}, kind=${extraction.kind}, ref=${extraction.entryRef}`
   );
 
-  const ledger = loadLedger();
-  const crossCheck = await buildCrossCheck(extraction, msg.dateIso);
   const addedShadow = extraction.isMarketRelevant
     ? upsertShadowSignal(ledger, { msg, extraction, crossCheck })
     : null;
@@ -176,8 +232,22 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
   saveProcessedIds(processedIds);
 
   if (options.notifyTelegram) {
-    const notice = formatRoseAnalysisNotice({ msg, parentMsg, extraction, crossCheck, addedShadow });
-    await sendTelegramMessage(notice);
+    const origOk = await sendRoseOriginalPost({ msg, parentMsg });
+    if (!origOk && (msg.text || msg.mediaFile || parentMsg?.mediaFile)) {
+      queuePendingNotify({ kind: 'original', msg, parentMsg });
+    }
+    const notice = formatRoseAnalysisNotice({
+      msg,
+      parentMsg,
+      extraction,
+      crossCheck,
+      addedShadow,
+      skipRawSnippet: true,
+    });
+    const noteOk = await sendTelegramMessage(notice);
+    if (!noteOk && notice) {
+      queuePendingNotify({ kind: 'text', text: notice });
+    }
   }
 }
 
@@ -208,15 +278,17 @@ async function main() {
 
   console.log(`[RoseAgent] Connected read-only to "${sourceLabel}" (id=${sourceId})`);
 
-  // Silent initial backfill on startup (unless --catchup-notify explicitly requested)
+  // Silent initial backfill for old messages, but still notify recent messages (<20m) that arrived during a restart
   const initialMsgs = await withTimeout(client.getMessages(entity, { limit: 10 }), 20_000, 'initial getMessages');
   for (const m of initialMsgs.reverse()) {
     try {
-      await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: catchupNotify });
+      const isRecent = Date.now() - (m.date || 0) * 1000 < 20 * 60_000;
+      await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: catchupNotify || isRecent });
     } catch (err) {
       console.error(`[RoseAgent] Backfill error on #${m.id}:`, err.message);
     }
   }
+  await flushPendingNotifies();
 
   // Run initial Shadow grading pass
   const ledgerInit = loadLedger();
@@ -260,13 +332,22 @@ async function main() {
         if (!client.connected) {
           await withTimeout(client.connect(), 15_000, 'reconnect');
         }
+        await flushPendingNotifies();
         const recent = await withTimeout(client.getMessages(entity, { limit: 5 }), 20_000, 'poll getMessages');
         for (const m of recent.reverse()) {
           await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: true });
         }
         const ledger = loadLedger();
-        const changed = await gradeActiveSignals(ledger, (closedSig) => recordOutcomeToWiki(closedSig, ledger));
+        const reEvents = [];
+        const changed = await gradeActiveSignals(ledger, {
+          onClosed: (closedSig) => recordOutcomeToWiki(closedSig, ledger),
+          onReEntryEvent: (evt) => reEvents.push(evt),
+        });
         if (changed) saveLedger(ledger);
+        for (const evt of reEvents) {
+          const text = formatRoseReEntryNotice(evt);
+          if (text) await sendTelegramMessage(text);
+        }
         lastPollOkAt = Date.now();
       } catch (err) {
         console.warn('[RoseAgent] Poll error:', err instanceof Error ? err.message : err);
