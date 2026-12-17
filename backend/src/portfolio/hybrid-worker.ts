@@ -49,6 +49,13 @@ import {
   evaluateTurtleBreakoutCandidate,
   floorPriceToTickSize,
   getCurrent4hBucketUtc,
+  getClosedDailyCandles,
+  getLastClosedDayKeyUtc,
+  isDailyScanKey,
+  isPartialTpEnabled,
+  resolveTurtleExecutionMode,
+  computeTurtleDailyCloseIndicators,
+  type TurtleExecutionMode,
   isPositionLockedWinner,
   resolveTurtleDualRegime,
   type ChandelierTier,
@@ -332,6 +339,10 @@ export class CandleRamCache {
 
   public getCandles(symbol: string): DailyKlineBar[] | null {
     return this.cache.get(symbol)?.candles ?? null;
+  }
+
+  public getFetchedAt(symbol: string): number {
+    return this.cache.get(symbol)?.fetchedAt ?? 0;
   }
 
   public setCandles(symbol: string, candles: DailyKlineBar[]): void {
@@ -622,7 +633,10 @@ export async function selectTopMomentumSymbols(
 }
 
 /** Fetches 100 daily BTC candles + 24h ticker to compute true EMA20/EMA50 and Dual L/S regime signals. */
-export async function fetchBtcDualSignal(volGridController: VolatilityGridController): Promise<BtcDualSignal> {
+export async function fetchBtcDualSignal(
+  volGridController: VolatilityGridController,
+  opts?: { closedBarsOnly?: boolean; nowMs?: number }
+): Promise<BtcDualSignal> {
   try {
     const [klinesSettled, tickerSettled] = await Promise.allSettled([
       fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1d&limit=${DAILY_KLINE_FETCH_LIMIT}`, {
@@ -639,7 +653,9 @@ export async function fetchBtcDualSignal(volGridController: VolatilityGridContro
         volParams: volGridController.getLastParams(),
       };
     }
-    const data = (await klinesSettled.value.json()) as DailyKlineBar[];
+    const rawData = (await klinesSettled.value.json()) as DailyKlineBar[];
+    // Daily-close mode: drop today's forming bar; require yesterday's closed bar (fail-safe otherwise).
+    const data = opts?.closedBarsOnly ? getClosedDailyCandles(rawData, opts.nowMs ?? Date.now()) ?? [] : rawData;
     if (!Array.isArray(data) || data.length < 52) {
       return {
         btcPrice: 0, btcEma20: 0, btcEma50: 0, ema10: 0,
@@ -652,10 +668,15 @@ export async function fetchBtcDualSignal(volGridController: VolatilityGridContro
     const lastBar = data[data.length - 1];
     const todayOpen = parseFloat(lastBar[1]);
     const btcPrice = parseFloat(lastBar[4]);
-    const todayReturn = todayOpen > 0 ? (btcPrice - todayOpen) / todayOpen : 0;
+    let todayReturn = todayOpen > 0 ? (btcPrice - todayOpen) / todayOpen : 0;
+    if (opts?.closedBarsOnly) {
+      // research engine: both BTC crash/squeeze gates use the closed day's close-to-close return
+      const prevClose = parseFloat(data[data.length - 2][4]);
+      todayReturn = prevClose > 0 ? (btcPrice - prevClose) / prevClose : todayReturn;
+    }
 
     let rolling24hReturn = todayReturn;
-    if (tickerSettled.status === 'fulfilled' && tickerSettled.value.ok) {
+    if (!opts?.closedBarsOnly && tickerSettled.status === 'fulfilled' && tickerSettled.value.ok) {
       try {
         const tickerData = (await tickerSettled.value.json()) as { priceChangePercent?: string };
         if (tickerData?.priceChangePercent) {
@@ -727,7 +748,11 @@ export class HybridLiveWorker {
   private tickInProgress = false;
   private turtleCycleInProgress = false;
   private turtleCycleStartedAt = 0;
+  /** intraday4h mode: last 4h bucket scanned; daily_close mode: last closed-day key ('YYYY-MM-DD') scanned. */
   private lastScanBucket4h = '';
+  private readonly turtleMode: TurtleExecutionMode = resolveTurtleExecutionMode();
+  private dailyScanRetryAt = 0;
+  private closedCandleRetryAt = new Map<string, number>();
   private nativeStops = new Set<string>();
   private stopRetryAt = new Map<string, number>();
   private partialTpRetryAt = new Map<string, number>();
@@ -756,6 +781,8 @@ export class HybridLiveWorker {
       tier: RatchetTier;
       entryTime: number;
       partialTpDone: boolean;
+      /** daily_close mode: last closed-day key already applied to the trail */
+      lastTrailDay?: string;
     }
   >();
   public sameDaySlCooldown = new Map<string, string>();
@@ -808,7 +835,7 @@ export class HybridLiveWorker {
   }
 
   public async start(): Promise<void> {
-    console.log(`[HybridLiveWorker] Starting Turtle15 Dual L/S ${OFFICIAL_RELEASE_VERSION} O2+O3_R3.5% @4h (${HYBRID_POLICY_ID})...`);
+    console.log(`[HybridLiveWorker] Starting Turtle15 Dual L/S ${OFFICIAL_RELEASE_VERSION} O2+O3_R3.5% mode=${this.turtleMode} (${HYBRID_POLICY_ID})...`);
     await fs.mkdir(this.stateDir, { recursive: true });
 
     this.running = true;
@@ -1554,8 +1581,12 @@ export class HybridLiveWorker {
     const myStart = Date.now();
     this.turtleCycleStartedAt = myStart;
     this.turtleCycleInProgress = true;
+    const dailyMode = this.turtleMode === 'daily_close';
     try {
-      const btcSignal = await fetchBtcDualSignal(this.volatilityGridController);
+      const btcSignal = await fetchBtcDualSignal(
+        this.volatilityGridController,
+        dailyMode ? { closedBarsOnly: true } : undefined
+      );
       const regime = resolveTurtleDualRegime({
         btcPrice: btcSignal.btcPrice,
         btcEma20: btcSignal.btcEma20,
@@ -1650,12 +1681,25 @@ export class HybridLiveWorker {
           }
           if (!candles || candles.length < MIN_DAILY_BARS_FOR_TURTLE) continue;
 
-          const stat = stats24h.get(sym);
-          const ind = computeTurtleIndicators(candles, {
-            livePrice: stat?.lastPrice,
-            rolling24hQuoteVol: stat?.quoteVolume,
-            rolling24hRet: stat?.changePct,
-          });
+          let ind: ReturnType<typeof computeTurtleIndicators>;
+          if (dailyMode) {
+            // Signal on the just-closed daily candle; refetch once if the cached bars predate the close.
+            if (!getClosedDailyCandles(candles) || this.candleCache.getFetchedAt(sym) < Math.floor(Date.now() / 86_400_000) * 86_400_000) {
+              const fresh = await fetchCandles1d(sym);
+              if (fresh) {
+                this.candleCache.setCandles(sym, fresh);
+                candles = fresh;
+              }
+            }
+            ind = computeTurtleDailyCloseIndicators(candles);
+          } else {
+            const stat = stats24h.get(sym);
+            ind = computeTurtleIndicators(candles, {
+              livePrice: stat?.lastPrice,
+              rolling24hQuoteVol: stat?.quoteVolume,
+              rolling24hRet: stat?.changePct,
+            });
+          }
           if (!ind) continue;
 
           if (needLongs > 0) {
@@ -1710,12 +1754,12 @@ export class HybridLiveWorker {
         await fillSide(shortCands, needShorts, 'SHORT');
       }
 
-      const bucket = getCurrent4hBucketUtc();
+      const bucket = dailyMode ? getLastClosedDayKeyUtc() ?? this.lastScanBucket4h : getCurrent4hBucketUtc();
       if (allowEntries) {
         this.lastScanBucket4h = bucket;
       }
       console.log(
-        `[HybridLiveWorker] [Turtle4h] Scan ${bucket} UTC complete: regime=${regime.mode} (L=${regime.longSlots}, S=${regime.shortSlots}), closed=${closedSymbols.length}, opened=${openedPositions.length}`
+        `[HybridLiveWorker] [${dailyMode ? 'TurtleDaily' : 'Turtle4h'}] Scan ${bucket} UTC complete: regime=${regime.mode} (L=${regime.longSlots}, S=${regime.shortSlots}), closed=${closedSymbols.length}, opened=${openedPositions.length}`
       );
 
       if (closedSymbols.length > 0 || openedPositions.length > 0) {
@@ -1761,6 +1805,22 @@ export class HybridLiveWorker {
     } catch (err) {
       console.error(`[HybridLiveWorker] [EventShield] Emergency close failed for ${symbol}:`, err);
     }
+  }
+
+  /** Daily candles through yesterday's closed bar, refetching when the cached copy predates today's 00:00 UTC. */
+  private async getFreshClosedCandles(symbol: string): Promise<DailyKlineBar[] | null> {
+    const todayMidnight = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+    let candles = this.candleCache.getCandles(symbol);
+    if (!candles || this.candleCache.getFetchedAt(symbol) < todayMidnight || !getClosedDailyCandles(candles)) {
+      if (Date.now() < (this.closedCandleRetryAt.get(symbol) ?? 0)) return null;
+      const fresh = await fetchCandles1d(symbol);
+      if (fresh) {
+        this.candleCache.setCandles(symbol, fresh);
+        candles = fresh;
+      }
+      if (!fresh || !getClosedDailyCandles(fresh)) this.closedCandleRetryAt.set(symbol, Date.now() + 60_000);
+    }
+    return getClosedDailyCandles(candles);
   }
 
   /** Resolves actual post-fee realized PnL and closing price cleanly for both LONG (+qty) and SHORT (-qty). */
@@ -1914,12 +1974,33 @@ export class HybridLiveWorker {
     let latestActivePositions = activePositions.filter((p) => !closedThisTick.has(p.symbol));
 
     // 3. @4h Dual Breakout Entry & Regime Check (plus 10-minute off-cadence regime alignment)
-    const currentBucket = getCurrent4hBucketUtc();
-    const shouldRun4hEntries = !this.breakerLatched && this.lastScanBucket4h !== currentBucket;
-    const shouldRunRegimeCheck = !this.breakerLatched && !shouldRun4hEntries && this.tickCounter % REGIME_ALIGNMENT_TICKS === 0;
+    const dailyMode = this.turtleMode === 'daily_close';
+    const closedDayKey = dailyMode ? getLastClosedDayKeyUtc() : null;
+    let shouldRun4hEntries: boolean;
+    let shouldRunRegimeCheck: boolean;
+    if (dailyMode) {
+      if (closedDayKey && !isDailyScanKey(this.lastScanBucket4h)) {
+        // First run after switching from 4h buckets: never trade on a stale close mid-day; wait for the next 00:01 UTC.
+        console.log(
+          `[HybridLiveWorker] [TurtleDaily] Mode daily_close active; skipping scan for ${closedDayKey} (last 4h bucket ${this.lastScanBucket4h || '(none)'}). Next scan after 00:01 UTC.`
+        );
+        this.lastScanBucket4h = closedDayKey;
+      }
+      // Entries and regime exits happen together once per closed day (research engine parity).
+      shouldRun4hEntries =
+        !this.breakerLatched && closedDayKey !== null && this.lastScanBucket4h !== closedDayKey && Date.now() >= this.dailyScanRetryAt;
+      shouldRunRegimeCheck = false;
+    } else {
+      const currentBucket = getCurrent4hBucketUtc();
+      shouldRun4hEntries = !this.breakerLatched && this.lastScanBucket4h !== currentBucket;
+      shouldRunRegimeCheck = !this.breakerLatched && !shouldRun4hEntries && this.tickCounter % REGIME_ALIGNMENT_TICKS === 0;
+    }
 
     if (shouldRun4hEntries || shouldRunRegimeCheck) {
       const mutated = await this.runTurtleCycle(shouldRun4hEntries);
+      if (dailyMode && closedDayKey && this.lastScanBucket4h !== closedDayKey) {
+        this.dailyScanRetryAt = Date.now() + 60_000; // scan failed (e.g. BTC bar not final yet); retry in 60s
+      }
       if (mutated) {
         const [refreshedAccount, refreshedPositions] = await Promise.all([
           this.broker.getAccount(),
@@ -1975,6 +2056,7 @@ export class HybridLiveWorker {
         const currentRet = side === 'LONG' ? (mark - entry) / entry : (entry - mark) / entry;
         const cachedCandles = this.candleCache.getCandles(p.symbol);
         const freshInd = cachedCandles ? computeTurtleIndicators(cachedCandles) : null;
+        const dailyTrail = dailyMode;
         let rState = this.ratchetState.get(p.symbol);
         if (!rState || rState.side !== side || Math.abs(rState.entryPrice - entry) / entry > 0.005) {
           const symAtr = freshInd?.atr14Pct ?? (cachedCandles ? computeSymbolAtr14Pct(cachedCandles) : 0.06);
@@ -1988,15 +2070,17 @@ export class HybridLiveWorker {
             entryPrice: entry,
             currentSl: initSl,
             initialSlPct,
-            extremePrice: side === 'LONG' ? Math.max(entry, mark) : Math.min(entry, mark),
-            maxRet: Math.max(0, currentRet),
+            extremePrice: dailyTrail ? entry : side === 'LONG' ? Math.max(entry, mark) : Math.min(entry, mark),
+            maxRet: dailyTrail ? 0 : Math.max(0, currentRet),
             atr14Pct: symAtr,
             tier: 'initial',
             entryTime: Date.now(),
             partialTpDone: false,
+            // daily_close: first trail update uses the NEXT closed candle after entry
+            lastTrailDay: dailyTrail ? closedDayKey ?? undefined : undefined,
           };
           this.ratchetState.set(p.symbol, rState);
-        } else {
+        } else if (!dailyTrail) {
           rState.extremePrice = side === 'LONG' ? Math.max(rState.extremePrice, mark) : Math.min(rState.extremePrice, mark);
           rState.maxRet = Math.max(rState.maxRet, currentRet);
           if (freshInd && freshInd.atr14Pct > 0) {
@@ -2004,11 +2088,36 @@ export class HybridLiveWorker {
           }
         }
 
+        // daily_close trail: once per closed day, advance extreme/maxRet with that day's CLOSE and ATR through it.
+        let dailyTrailDue = false;
+        if (dailyTrail && closedDayKey && rState.lastTrailDay !== closedDayKey) {
+          const closedCandles = await this.getFreshClosedCandles(p.symbol);
+          if (closedCandles) {
+            const dClose = parseFloat(closedCandles[closedCandles.length - 1][4]);
+            if (Number.isFinite(dClose) && dClose > 0) {
+              rState.extremePrice = side === 'LONG' ? Math.max(rState.extremePrice, dClose) : Math.min(rState.extremePrice, dClose);
+              const closeRet = side === 'LONG' ? (dClose - entry) / entry : (entry - dClose) / entry;
+              rState.maxRet = Math.max(rState.maxRet, closeRet);
+              const dAtr = computeSymbolAtr14Pct(closedCandles);
+              if (Number.isFinite(dAtr) && dAtr > 0) rState.atr14Pct = dAtr;
+              rState.lastTrailDay = closedDayKey;
+              dailyTrailDue = true;
+            }
+          }
+        }
+
         let didPartialTpThisTick = false;
         const filter = this.exchangeFilters[p.symbol];
         const retryPartialAt = this.partialTpRetryAt.get(p.symbol) ?? 0;
         const notAtStopYet = side === 'LONG' ? mark > rState.currentSl : mark < rState.currentSl;
-        if (!this.breakerLatched && !rState.partialTpDone && filter && notAtStopYet && Date.now() >= retryPartialAt) {
+        if (
+          isPartialTpEnabled(this.turtleMode) &&
+          !this.breakerLatched &&
+          !rState.partialTpDone &&
+          filter &&
+          notAtStopYet &&
+          Date.now() >= retryPartialAt
+        ) {
           const tpPlan = computePartialTakeProfitPlan({
             side,
             signedQty: qty,
@@ -2070,16 +2179,19 @@ export class HybridLiveWorker {
           }
         }
 
-        const ch = computeChandelierStop({
-          side,
-          entryPrice: entry,
-          extremePrice: rState.extremePrice,
-          currentSl: rState.currentSl,
-          maxRet: rState.maxRet,
-          atr14Pct: rState.atr14Pct,
-          tickSize,
-          partialTpDone: rState.partialTpDone,
-        });
+        const ch =
+          dailyTrail && !dailyTrailDue
+            ? { targetSl: rState.currentSl, tier: rState.tier as ChandelierTier, shouldUpdate: false }
+            : computeChandelierStop({
+                side,
+                entryPrice: entry,
+                extremePrice: rState.extremePrice,
+                currentSl: rState.currentSl,
+                maxRet: rState.maxRet,
+                atr14Pct: rState.atr14Pct,
+                tickSize,
+                partialTpDone: rState.partialTpDone,
+              });
 
         if (ch.shouldUpdate) {
           const oldSl = rState.currentSl;

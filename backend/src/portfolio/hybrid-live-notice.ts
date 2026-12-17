@@ -5,10 +5,12 @@ import path from 'node:path';
 import { isTelegramEnabled, telegramConfig } from '../config/telegram';
 import { createLiveTelegramSender } from './live-telegram-transport';
 import type { HybridLiveState } from './hybrid-worker';
+import { resolveTurtleExecutionMode } from './turtle-dual-strategy';
 import { handleHybridAgyCommand } from '../services/telegram/agy-chat.service';
 import { downloadTelegramPhoto } from '../services/telegram/telegram-client';
 
-export const OFFICIAL_RELEASE_VERSION = 'v2.1.1';
+export const OFFICIAL_RELEASE_VERSION = 'v2.2.0';
+const isDailyCloseMode = (): boolean => resolveTurtleExecutionMode() === 'daily_close';
 
 const agent = new https.Agent({ family: 4, keepAlive: true });
 
@@ -149,7 +151,7 @@ export function formatHybridRebalanceNotice(input: {
   scanBucket?: string;
   regimeLabel?: string;
 }): string {
-  const lines = [`🔄 QUÉT BREAKOUT @4H — TURTLE15 DUAL L/S (${OFFICIAL_RELEASE_VERSION})`];
+  const lines = [`🔄 QUÉT BREAKOUT ${isDailyCloseMode() ? 'ĐÓNG NẾN NGÀY' : '@4H'} — TURTLE15 DUAL L/S (${OFFICIAL_RELEASE_VERSION})`];
   if (input.regimeLabel) {
     lines.push(`• Chế độ BTC: ${input.regimeLabel}`);
   }
@@ -166,7 +168,11 @@ export function formatHybridRebalanceNotice(input: {
     lines.push('• Giữ nguyên vị thế hiện tại.');
   }
   if (input.scanBucket) {
-    lines.push(`• Khung quét: ${input.scanBucket} UTC (Chu kỳ 4h kế tiếp)`);
+    lines.push(
+      isDailyCloseMode()
+        ? `• Nến ngày đã đóng: ${input.scanBucket} UTC (quét tiếp sau 00:01 UTC ngày mai)`
+        : `• Khung quét: ${input.scanBucket} UTC (Chu kỳ 4h kế tiếp)`
+    );
   } else if (input.nextRebalanceDate) {
     lines.push(`• Mốc kế tiếp: ${input.nextRebalanceDate}`);
   }
@@ -301,6 +307,8 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         ? '🚨 CẦU CHÌ ĐÃ KÍCH HOẠT'
         : isStale
         ? `⚠️ Worker phản hồi chậm (${ageSec}s trước)`
+        : isDailyCloseMode()
+        ? '✅ Đang giám sát (SL sàn 24/7, quét + dời trail lúc đóng nến ngày 00:01 UTC)'
         : '✅ Đang giám sát (nhịp 3s, quét @4h)';
 
       const lines = [
@@ -315,7 +323,11 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         `• Vị thế đang giữ: ${positions.length} lệnh (${positions.map((p) => `${p.qty < 0 ? 'SHORT ' : 'LONG '}${coin(p.symbol)}`).join(', ') || 'trống'})`,
       ];
       if (state.lastScanBucket4h) {
-        lines.push(`• Phiên quét @4h gần nhất: ${state.lastScanBucket4h} UTC`);
+        lines.push(
+          /^\d{4}-\d{2}-\d{2}$/.test(state.lastScanBucket4h)
+            ? `• Phiên quét nến ngày gần nhất: đóng nến ${state.lastScanBucket4h} UTC`
+            : `• Phiên quét @4h gần nhất: ${state.lastScanBucket4h} UTC`
+        );
       }
       if (regimeLine) {
         lines.push(`• Chế độ thị trường: ${regimeLine}`);
@@ -354,8 +366,13 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
         }
       }
       lines.push('');
-      lines.push(`• Bộ lọc: Donchian 15d + EMA20/EMA50 đồng pha + Vol >= 1.25x @4h`);
-      lines.push(`• Chốt lời: Partial TP 50% tại +18% · phần dư gồng Chandelier 2.5x ATR`);
+      if (isDailyCloseMode()) {
+        lines.push(`• Bộ lọc: Donchian 15d + EMA20/EMA50 đồng pha + Vol >= 1.25x (xác nhận bằng nến ngày đã đóng)`);
+        lines.push(`• Chốt lời: không chốt từng phần · gồng Chandelier 2.5x ATR theo giá đóng nến ngày`);
+      } else {
+        lines.push(`• Bộ lọc: Donchian 15d + EMA20/EMA50 đồng pha + Vol >= 1.25x @4h`);
+        lines.push(`• Chốt lời: Partial TP 50% tại +18% · phần dư gồng Chandelier 2.5x ATR`);
+      }
       lines.push(`• Cửa chặn BTC: Long freeze <= -4.0% · Short freeze >= +4.0% (24h)`);
       lines.push(`• Trần rủi ro: ${usd(dailyLimit)}/ngày (giữ nguyên lệnh đã khóa lãi >= +1%)`);
       return lines.join('\n');

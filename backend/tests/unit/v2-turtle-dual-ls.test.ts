@@ -1,3 +1,5 @@
+// Legacy v2.1.1 behaviour suite (4h intraday entries, live trail, partial TP); v2.2.0 daily-close is covered in v220-turtle-daily-close.test.ts
+process.env.TURTLE_EXECUTION_MODE = 'intraday4h';
 import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';

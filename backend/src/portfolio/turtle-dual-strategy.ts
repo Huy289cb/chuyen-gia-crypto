@@ -1,5 +1,11 @@
 /**
- * Production Strategy Engine v2.1.1: O2+O3_R3.5% @4h + Partial TP 50%@+18% (Turtle15 Dual L/S)
+ * Production Strategy Engine v2.2.0: Turtle15 Dual L/S, daily-close execution (no partial TP) by default.
+ * v2.2.0 (2026-12-17): entries, regime exits and the 2.5x ATR chandelier trail are evaluated once per day on the
+ * closed UTC daily candle and the 50% partial TP is disabled (TURTLE_EXECUTION_MODE=intraday4h restores v2.1.1).
+ * Research (921 USDT-M symbols incl. 166 delisted, 2020-03..2026-12, base costs): v2.1.1-style intraday execution
+ * CAGR 34% / MDD 81.5% / PF 1.09; daily-close + no partial TP CAGR 88% / MDD 60% / PF 1.38.
+ *
+ * v2.1.1 history: O2+O3_R3.5% @4h + Partial TP 50%@+18%
  * ========================================================================
  * Deep-audit verified (verify-v21-candb-audit.py) across 2,430d (2020-2026: $9,563.8 Comp from $92.37,
  * MDD 51.7%), untouched OOS (2024-2026: +104.5u PF 1.39, NoTop3 +5.5u), 1,500d ($459.7 Comp, 2x NB $316.6),
@@ -528,6 +534,61 @@ export function isPositionLockedWinner(side: TurtleSide, entryPrice: number, slP
   return side === 'LONG'
     ? slPrice >= entryPrice * (1.0 + LOCKED_WINNER_MIN_PROFIT_PCT)
     : slPrice <= entryPrice * (1.0 - LOCKED_WINNER_MIN_PROFIT_PCT);
+}
+
+/**
+ * v2.2.0 execution mode (2026-12-17 research): 'daily_close' = entries, regime exits and chandelier trail are all
+ * evaluated once per day on the just-closed UTC daily candle, and the 50% partial TP is disabled.
+ * 'intraday4h' = legacy v2.1.1 behaviour (4h live-price breakout entries, 3s live trail, partial TP @ +18%).
+ * Rollback without a code change: set env TURTLE_EXECUTION_MODE=intraday4h and restart the worker.
+ */
+export type TurtleExecutionMode = 'daily_close' | 'intraday4h';
+/** Wait this long after 00:00 UTC so the previous daily candle is final on Binance before acting on it. */
+export const TURTLE_DAILY_CLOSE_SETTLE_MS = 60_000;
+const DAY_MS = 86_400_000;
+
+export function resolveTurtleExecutionMode(raw: string | undefined = process.env.TURTLE_EXECUTION_MODE): TurtleExecutionMode {
+  return raw === 'intraday4h' ? 'intraday4h' : 'daily_close';
+}
+
+export function isPartialTpEnabled(mode: TurtleExecutionMode): boolean {
+  return mode === 'intraday4h';
+}
+
+/** 'YYYY-MM-DD' of the last fully closed UTC daily candle, or null while inside the settle window after midnight. */
+export function getLastClosedDayKeyUtc(nowMs = Date.now()): string | null {
+  const midnight = Math.floor(nowMs / DAY_MS) * DAY_MS;
+  if (nowMs - midnight < TURTLE_DAILY_CLOSE_SETTLE_MS) return null;
+  return new Date(midnight - DAY_MS).toISOString().slice(0, 10);
+}
+
+export function isDailyScanKey(key: string | undefined | null): boolean {
+  return typeof key === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(key);
+}
+
+/** Daily candles strictly before today's forming bar; null unless the last one is yesterday's (fresh, closed) bar. */
+export function getClosedDailyCandles(candles: readonly DailyKlineBar[] | null | undefined, nowMs = Date.now()): DailyKlineBar[] | null {
+  if (!candles || candles.length === 0) return null;
+  const todayMidnight = Math.floor(nowMs / DAY_MS) * DAY_MS;
+  const closed = candles.filter((b) => b[0] < todayMidnight);
+  if (closed.length === 0 || closed[closed.length - 1][0] !== todayMidnight - DAY_MS) return null;
+  return closed;
+}
+
+/**
+ * Daily-close Turtle indicators (matches the research engine's daily-close entry): price = yesterday's close,
+ * Donchian/avg-volume over the 15/20 bars before it, EMAs stepped with that close, volRatio = that day's quote volume
+ * / avg20, knife filters use close-vs-open and close-vs-previous-close of that day.
+ */
+export function computeTurtleDailyCloseIndicators(candles: readonly DailyKlineBar[] | null | undefined, nowMs = Date.now()): TurtleIndicators | null {
+  const closed = getClosedDailyCandles(candles, nowMs);
+  if (!closed) return null;
+  const last = closed[closed.length - 1];
+  const qv = last[7] !== undefined ? parseFloat(String(last[7])) : NaN;
+  return computeTurtleIndicators(closed, {
+    rolling24hQuoteVol: Number.isFinite(qv) && qv > 0 ? qv : undefined,
+    nowMs: last[0] + 1,
+  });
 }
 
 export function getCurrent4hBucketUtc(nowMs = Date.now()): string {
