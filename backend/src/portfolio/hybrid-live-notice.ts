@@ -522,12 +522,70 @@ export function formatRoseShadowSummary(
         wins?: number;
         losses?: number;
         netPnlUsd?: number;
+        pullback?: {
+          tracked?: number;
+          watching?: number;
+          active?: number;
+          closed?: number;
+          missed?: number;
+          wins?: number;
+          losses?: number;
+          netPnlUsd?: number;
+          floatingUsd?: number;
+        };
+        reEntries?: {
+          tracked?: number;
+          watching?: number;
+          active?: number;
+          closed?: number;
+          missed?: number;
+          wins?: number;
+          losses?: number;
+          netPnlUsd?: number;
+          floatingUsd?: number;
+        };
+        selective?: {
+          qualified?: number;
+          filteredOut?: number;
+          watching?: number;
+          active?: number;
+          closed?: number;
+          missed?: number;
+          wins?: number;
+          losses?: number;
+          pf?: number | null;
+          netPnlUsd?: number;
+          floatingUsd?: number;
+        };
       };
+      reEntries?: Array<{
+        id: string;
+        rootMsgId: number;
+        reEntryGen?: number;
+        symbol: string;
+        bias: string;
+        limitPrice: number;
+        runawayCancelPrice?: number;
+        entryPrice: number;
+        currentPrice?: number;
+        status: string;
+        closeReason?: string | null;
+        livePnlPct?: number | null;
+        netPnlPct?: number | null;
+        exitPrice?: number | null;
+        trailingLocked?: boolean;
+      }>;
       signals?: Array<{
         msgId: number;
         createdAt?: string;
         symbol: string;
         bias: string;
+        horizon?: 'SWING' | 'LONG_TERM';
+        horizonDays?: number;
+        simSlPct?: number;
+        trailingLocked?: boolean;
+        targetLow?: number | null;
+        targetHigh?: number | null;
         entryPrice: number;
         currentPrice?: number;
         chartLagPct?: number | null;
@@ -538,6 +596,16 @@ export function formatRoseShadowSummary(
         maePct?: number | null;
         netPnlPct?: number | null;
         exitPrice?: number | null;
+        pullback?: {
+          limitPrice?: number;
+          status?: string;
+          entryPrice?: number;
+          livePnlPct?: number | null;
+          netPnlPct?: number | null;
+          closeReason?: string | null;
+          maePct?: number | null;
+          trailingLocked?: boolean;
+        } | null;
       }>;
     };
     const st = ledger.stats || {};
@@ -545,11 +613,16 @@ export function formatRoseShadowSummary(
     const primarySigs = sigs.filter((s) => !s.isFollowUp);
     const primaryCount = st.primarySignals ?? primarySigs.length;
     const followUps = st.followUps ?? sigs.filter((s) => s.isFollowUp).length;
-    const active = st.active ?? primarySigs.filter((s) => s.status === 'ACTIVE').length;
+    const activeList = primarySigs.filter((s) => s.status === 'ACTIVE');
+    const active = st.active ?? activeList.length;
     const closed = st.closed ?? primarySigs.filter((s) => s.status === 'CLOSED').length;
     const wins = st.wins || 0;
     const losses = st.losses || 0;
     const netUsd = Number(st.netPnlUsd || 0);
+    const floatingUsd = activeList.reduce((acc, s) => acc + Number(s.livePnlPct || 0), 0);
+    const longTermList = primarySigs.filter((s) => s.horizon === 'LONG_TERM');
+    const longTermCount = longTermList.length;
+    const swingCount = primaryCount - longTermCount;
     const wr = closed > 0 ? `${((wins / closed) * 100).toFixed(1)}%` : 'Chưa có';
 
     const closedList = primarySigs.filter((s) => s.status === 'CLOSED');
@@ -563,15 +636,94 @@ export function formatRoseShadowSummary(
       v !== undefined && v !== null && Number.isFinite(v) ? px(v) : '?';
     const fmtPct = (v?: number | null): string =>
       v !== undefined && v !== null && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : '?';
+    const fmtSignedUsd = (v: number): string => `${v >= 0 ? '+' : ''}${v.toFixed(2)} USDT`;
 
     const lines = [
       '🌹 BẢNG ĐIỂM ROSE (CHẠY GIẤY 0Đ — KHÔNG DÙNG TIỀN THẬT)',
-      `• Kèo chính theo dõi: ${primaryCount} kèo (${active} đang chạy · ${closed} đã chốt)`,
+      `• Kèo chính theo dõi: ${primaryCount} kèo (${active} đang chạy · ${closed} đã chốt | ⚡ ${swingCount} Ngắn hạn · 🏔️ ${longTermCount} Dài hạn)`,
       ...(followUps > 0 ? [`• Bài nhắc lại cùng sóng (24h): ${followUps} bài (không đếm trùng)`] : []),
       `• Kết quả đã chốt: ${wins} thắng / ${losses} thua (Tỉ lệ thắng: ${wr} · Hệ số lời/lỗ: ${pf})`,
-      `• Lãi/lỗ giả lập ($100/kèo, đã trừ phí & SL -10%): ${netUsd >= 0 ? '+' : ''}${netUsd.toFixed(2)} USDT`,
+      `• Lãi/lỗ đã chốt ($100/kèo, đã trừ phí): ${fmtSignedUsd(netUsd)}${active > 0 ? ` · Đang chạy: ${fmtSignedUsd(floatingUsd)}` : ''}`,
+      '• Quy tắc giấy: ⚡ Ngắn hạn (7d · SL -10% · +10% khóa +2%) | 🏔️ Dài hạn (90d · SL đáy -20%~-35% · +50% trailing · Cách B khóa +2% khi +20%)',
       '• Tiêu chuẩn tin cậy: Cần >= 30 kèo chốt & PF >= 1.30 mới xét dùng.',
     ];
+
+    if (longTermCount > 0) {
+      const ltClosedUsd = longTermList
+        .filter((s) => s.status === 'CLOSED')
+        .reduce((a, s) => a + (Number(s.netPnlPct || 0)), 0);
+      const ltActiveUsd = longTermList
+        .filter((s) => s.status === 'ACTIVE')
+        .reduce((a, s) => a + Number(s.livePnlPct || 0), 0);
+      const pbStats = st.pullback || {};
+      const pbTracked = pbStats.tracked ?? longTermList.filter((s) => s.pullback).length;
+      if (pbTracked > 0) {
+        const pbClosed = pbStats.closed ?? 0;
+        const pbActive = pbStats.active ?? 0;
+        const pbWatching = pbStats.watching ?? 0;
+        const pbMissed = pbStats.missed ?? 0;
+        const pbWins = pbStats.wins ?? 0;
+        const pbLosses = pbStats.losses ?? 0;
+        const pbNet = Number(pbStats.netPnlUsd || 0);
+        const pbFloat = Number(pbStats.floatingUsd || 0);
+        lines.push('', '⚖️ SO SÁNH CÁC CHIẾN THUẬT ROSE');
+        lines.push(
+          `• Cách A (Vào ngay mọi kèo 90d): ${longTermCount} kèo · Chốt ${fmtSignedUsd(ltClosedUsd)} · Đang chạy ${fmtSignedUsd(ltActiveUsd)} · Tổng ${fmtSignedUsd(ltClosedUsd + ltActiveUsd)}`
+        );
+        lines.push(
+          `• Cách B (Limit -8%/72h + BE20 +20%➔+2%): ${pbActive + pbClosed} khớp (${pbWins}T/${pbLosses}B) · ${pbWatching} canh · ${pbMissed} lỡ · Chốt ${fmtSignedUsd(pbNet)} · Đang ${fmtSignedUsd(pbFloat)} · Tổng ${fmtSignedUsd(pbNet + pbFloat)}`
+        );
+      }
+    }
+
+    const sel = st.selective;
+    if (sel && ((sel.qualified ?? 0) > 0 || (sel.filteredOut ?? 0) > 0)) {
+      const selPfStr = sel.pf ? `PF ${sel.pf}` : 'PF -';
+      const selNet = Number(sel.netPnlUsd || 0);
+      const selFloat = Number(sel.floatingUsd || 0);
+      lines.push(
+        `• 🏆 Cách C (Chọn lọc: BEARISH + BULLISH 90d Thuận pha Limit -8% + BE20): ${sel.qualified ?? 0} đạt chuẩn (đã lọc bỏ ${sel.filteredOut ?? 0} kèo ngược pha) · Chốt ${sel.wins ?? 0}T/${sel.losses ?? 0}B (${selPfStr}) ${fmtSignedUsd(selNet)}${(sel.active ?? 0) > 0 ? ` · Đang ${fmtSignedUsd(selFloat)}` : ''}`
+      );
+    }
+
+    const reList = ledger.reEntries || [];
+    if (reList.length > 0) {
+      const reSt = st.reEntries || {};
+      const reWatch = reSt.watching ?? reList.filter((r) => r.status === 'WATCHING').length;
+      const reAct = reSt.active ?? reList.filter((r) => r.status === 'ACTIVE').length;
+      const reCls = reSt.closed ?? reList.filter((r) => r.status === 'CLOSED').length;
+      const reMiss = reSt.missed ?? reList.filter((r) => r.status === 'MISSED').length;
+      const reWins = reSt.wins ?? 0;
+      const reLosses = reSt.losses ?? 0;
+      const reNet = Number(reSt.netPnlUsd || 0);
+      const reFloat = Number(reSt.floatingUsd || 0);
+      lines.push('', '🔄 SÓNG NỐI SAU TRAILING (RE-ENTRY -10% / 14D)');
+      lines.push(
+        `• Tổng quan: ${reAct + reCls} khớp (${reWins}T/${reLosses}B) · ${reWatch} đang canh · ${reMiss} hủy · Chốt ${fmtSignedUsd(reNet)} · Đang chạy ${fmtSignedUsd(reFloat)}`
+      );
+      for (const re of [...reList].slice(-4).reverse()) {
+        const name = coin(re.symbol);
+        const dirText = re.bias === 'BULLISH' ? 'LONG' : 'SHORT';
+        const gen = re.reEntryGen || 1;
+        if (re.status === 'WATCHING') {
+          lines.push(
+            `• 👀 ${name} (Sóng ${gen} · ${dirText}): Đang canh hồi -10% tại ${fmtPx(re.limitPrice)} (Giá hiện tại ${fmtPx(re.currentPrice)} · Hủy > ${fmtPx(re.runawayCancelPrice)})`
+          );
+        } else if (re.status === 'ACTIVE') {
+          lines.push(
+            `• 🎯 ${name} (Sóng ${gen} · ${dirText}): Đã khớp ${fmtPx(re.entryPrice)} ➔ Đang ${fmtPct(re.livePnlPct)}${re.trailingLocked ? ' · Trailing khóa lãi' : ''}`
+          );
+        } else if (re.status === 'CLOSED') {
+          lines.push(
+            `• ${(re.netPnlPct || 0) > 0 ? '✅' : '🛑'} ${name} (Sóng ${gen}): ${fmtPx(re.entryPrice)} ➔ ${fmtPx(re.exitPrice)} (${re.closeReason} · ${fmtPct(re.netPnlPct)})`
+          );
+        } else if (re.status === 'MISSED') {
+          lines.push(
+            `• 💨 ${name} (Sóng ${gen}): Bỏ qua (${re.closeReason === 'MISSED_RUNAWAY' ? 'bay +25% không hồi' : 'hết 14 ngày'})`
+          );
+        }
+      }
+    }
 
     const recentPrimary = [...primarySigs].sort((a, b) => a.msgId - b.msgId).slice(-8).reverse();
     if (recentPrimary.length > 0) {
@@ -580,24 +732,38 @@ export function formatRoseShadowSummary(
         const dirText = r.bias === 'BULLISH' ? 'Hô TĂNG' : r.bias === 'BEARISH' ? 'Hô GIẢM' : 'Trung tính';
         const dateTag = r.createdAt ? `${r.createdAt.slice(8, 10)}/${r.createdAt.slice(5, 7)}` : '';
         const name = coin(r.symbol);
+        const hTag = r.horizon === 'LONG_TERM' ? `🏔️ ${r.horizonDays || 90}d` : `⚡ ${r.horizonDays || 7}d`;
         let statusLine = '';
         if (r.status === 'CLOSED') {
           const isWin = (r.netPnlPct || 0) > 0;
           const reasonVi =
             r.closeReason === 'TARGET_HIT'
               ? 'Chạm vùng mục tiêu'
+              : r.closeReason === 'TRAIL_PROFIT'
+              ? 'Chốt Trailing bảo toàn lãi'
+              : r.closeReason === 'SL_STRUCT_HIT'
+              ? `Thủng đáy cấu trúc (-${r.simSlPct ?? 25}%)`
               : r.closeReason === 'SL_10_HIT'
               ? 'Dính SL giả lập -10%'
+              : r.closeReason === 'EXPIRED_90D'
+              ? 'Hết hạn 90 ngày'
               : 'Hết hạn 7 ngày';
-          statusLine = `${isWin ? '✅' : '🛑'} ${name} · ${dirText} (${dateTag}): ${reasonVi} (${fmtPct(r.netPnlPct)})`;
+          statusLine = `${isWin ? '✅' : '🛑'} ${name} [${hTag}] · ${dirText} (${dateTag}): ${reasonVi} (${fmtPct(r.netPnlPct)})`;
         } else {
-          statusLine = `⏳ ${name} · ${dirText} (${dateTag}): Đang chạy ${fmtPct(r.livePnlPct)}`;
+          statusLine = `⏳ ${name} [${hTag}] · ${dirText} (${dateTag}): Đang chạy ${fmtPct(r.livePnlPct)}`;
         }
         const pricePart =
           r.status === 'CLOSED'
             ? `Vào ${fmtPx(r.entryPrice)} ➔ Chốt ${fmtPx(r.exitPrice)}`
             : `Vào ${fmtPx(r.entryPrice)} ➔ Hiện tại ${fmtPx(r.currentPrice ?? r.entryPrice)}`;
         const extras: string[] = [];
+        if (r.status !== 'CLOSED' && r.simSlPct) {
+          extras.push(r.trailingLocked ? 'Trailing đang khóa lãi' : `SL giấy -${r.simSlPct}%`);
+        }
+        if (r.status !== 'CLOSED' && r.targetLow) {
+          const tgtLabel = r.targetHigh ? `${fmtPx(r.targetLow)}–${fmtPx(r.targetHigh)}` : fmtPx(r.targetLow);
+          extras.push(`TP ${tgtLabel}`);
+        }
         if (r.chartLagPct !== undefined && r.chartLagPct !== null) {
           extras.push(`Lệch ảnh ${fmtPct(r.chartLagPct)}`);
         }
@@ -606,6 +772,29 @@ export function formatRoseShadowSummary(
         }
         lines.push(`• ${statusLine}`);
         lines.push(`   ${pricePart}${extras.length ? ` (${extras.join(' · ')})` : ''}`);
+
+        if (r.pullback && r.pullback.status) {
+          const pb = r.pullback;
+          const limStr = fmtPx(pb.limitPrice);
+          if (pb.status === 'WATCHING') {
+            lines.push(`   👀 Cách B (-8%): Đang canh tại ${limStr} (chưa khớp)`);
+          } else if (pb.status === 'ACTIVE') {
+            lines.push(`   🎯 Cách B (-8%): Đã khớp ${limStr} ➔ Đang ${fmtPct(pb.livePnlPct)}`);
+          } else if (pb.status === 'CLOSED') {
+            const pbReason =
+              pb.closeReason === 'TARGET_HIT'
+                ? 'Chạm mục tiêu'
+                : pb.closeReason === 'TRAIL_PROFIT'
+                ? 'Chốt Trailing'
+                : pb.closeReason === 'SL_STRUCT_HIT'
+                ? 'Thủng SL đáy'
+                : 'Hết hạn 90d';
+            lines.push(`   🎯 Cách B (-8%): Đã khớp ${limStr} ➔ ${pbReason} (${fmtPct(pb.netPnlPct)})`);
+          } else if (pb.status === 'MISSED') {
+            const missWhy = pb.closeReason === 'MISSED_CHASE' ? 'bay +15% trước khi hồi' : 'hết 72h chưa về';
+            lines.push(`   💨 Cách B (-8% tại ${limStr}): Lỡ tàu (${missWhy})`);
+          }
+        }
       }
     }
     return lines.join('\n');

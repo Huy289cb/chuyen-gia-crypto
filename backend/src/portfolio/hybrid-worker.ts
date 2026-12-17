@@ -326,6 +326,7 @@ export function computeSymbolAtr14Pct(candles: DailyKlineBar[]): number {
 export class CandleRamCache {
   private cache = new Map<string, { fetchedAt: number; candles: DailyKlineBar[] }>();
   private prefetching = false;
+  private prefetchStartedAt = 0;
   private lastPrefetchAt = 0;
   private prefetch2355DoneDate = '';
 
@@ -351,7 +352,12 @@ export class CandleRamCache {
   }
 
   public async prefetchAll(symbols: readonly string[]): Promise<{ successCount: number; failCount: number }> {
-    if (this.prefetching) return { successCount: 0, failCount: 0 };
+    const PREFETCH_STALE_MS = 60_000;
+    if (this.prefetching && Date.now() - this.prefetchStartedAt < PREFETCH_STALE_MS) {
+      return { successCount: 0, failCount: 0 };
+    }
+    const myStart = Date.now();
+    this.prefetchStartedAt = myStart;
     this.prefetching = true;
     let successCount = 0;
     let failCount = 0;
@@ -361,17 +367,27 @@ export class CandleRamCache {
     try {
       for (let i = 0; i < targetList.length; i += chunkSize) {
         const chunk = targetList.slice(i, i + chunkSize);
-        await Promise.all(
-          chunk.map(async (sym) => {
-            const candles = await fetchCandles1d(sym);
-            if (candles) {
-              this.setCandles(sym, candles);
-              successCount++;
-            } else {
-              failCount++;
-            }
-          })
-        );
+        let chunkTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.all(
+            chunk.map(async (sym) => {
+              const candles = await fetchCandles1d(sym);
+              if (candles) {
+                this.setCandles(sym, candles);
+                successCount++;
+              } else {
+                failCount++;
+              }
+            })
+          ),
+          new Promise<void>((resolve) => {
+            chunkTimer = setTimeout(() => {
+              failCount += chunk.length;
+              resolve();
+            }, 12_000);
+          }),
+        ]);
+        if (chunkTimer) clearTimeout(chunkTimer);
         if (i + chunkSize < targetList.length) {
           await new Promise((r) => setTimeout(r, 100));
         }
@@ -379,7 +395,9 @@ export class CandleRamCache {
       this.lastPrefetchAt = Date.now();
       console.log(`[HybridLiveWorker] [CandleCache] Prefetch complete: ${successCount}/${targetList.length} symbols cached in RAM (${failCount} failures).`);
     } finally {
-      this.prefetching = false;
+      if (this.prefetchStartedAt === myStart) {
+        this.prefetching = false;
+      }
     }
     return { successCount, failCount };
   }
@@ -708,6 +726,7 @@ export class HybridLiveWorker {
   private eventShieldScanning = false;
   private tickInProgress = false;
   private turtleCycleInProgress = false;
+  private turtleCycleStartedAt = 0;
   private lastScanBucket4h = '';
   private nativeStops = new Set<string>();
   private stopRetryAt = new Map<string, number>();
@@ -1525,7 +1544,15 @@ export class HybridLiveWorker {
    * 2) When allowEntries=true (@4h cadence), scans Top30 >= $50M universe for Donchian15 + EMA20/50 + Vol>=1.25x breakouts.
    */
   public async runTurtleCycle(allowEntries: boolean): Promise<boolean> {
-    if (this.turtleCycleInProgress) return false;
+    const TURTLE_STALE_LOCK_MS = 90_000;
+    if (this.turtleCycleInProgress && Date.now() - this.turtleCycleStartedAt < TURTLE_STALE_LOCK_MS) {
+      return false;
+    }
+    if (this.turtleCycleInProgress) {
+      console.warn('[HybridLiveWorker] [Turtle4h] Resetting stale turtleCycleInProgress lock (>90s).');
+    }
+    const myStart = Date.now();
+    this.turtleCycleStartedAt = myStart;
     this.turtleCycleInProgress = true;
     try {
       const btcSignal = await fetchBtcDualSignal(this.volatilityGridController);
@@ -1597,7 +1624,7 @@ export class HybridLiveWorker {
         const universe = this.dynamicUniverseScanner
           .getUniverse()
           .filter((s) => s !== 'BTCUSDT' && /^[A-Z0-9_]{2,40}$/.test(s));
-        if (this.candleCache.getLastPrefetchAt() > 0 && Date.now() - this.candleCache.getLastPrefetchAt() > 20_000) {
+        if (Date.now() - this.candleCache.getLastPrefetchAt() > 20_000) {
           await this.candleCache.prefetchAll(this.getWatchedSymbols(universe));
         }
         const activeSyms = new Set(survivingNonGrid.map((p) => p.symbol));
@@ -1713,7 +1740,9 @@ export class HybridLiveWorker {
       console.error('[HybridLiveWorker] [Turtle4h] Error during Turtle cycle:', err);
       return false;
     } finally {
-      this.turtleCycleInProgress = false;
+      if (this.turtleCycleStartedAt === myStart) {
+        this.turtleCycleInProgress = false;
+      }
     }
   }
 
