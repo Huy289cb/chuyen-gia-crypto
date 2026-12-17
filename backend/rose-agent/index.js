@@ -33,6 +33,13 @@ const BRAIN_DIR = path.join(ROOT, 'data', 'rose-brain');
 const SESSION_FILE = path.join(BRAIN_DIR, '.rose.session');
 const PENDING_NOTIFY_PATH = path.join(BRAIN_DIR, 'pending-notify.json');
 
+// Last queue step entered; logged by the watchdog so a hung step can be identified instead of guessed.
+const stage = { name: 'startup', since: Date.now() };
+function setStage(name) {
+  stage.name = name;
+  stage.since = Date.now();
+}
+
 function loadPendingNotifies() {
   if (!fs.existsSync(PENDING_NOTIFY_PATH)) return [];
   try {
@@ -193,8 +200,10 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
     saveProcessedIds(processedIds);
     return;
   }
+  setStage(`msg#${m.id}:parent`);
   const parentMsg = await resolveParentMessage(client, entity, sourceLabel, sourceId, msg.replyToMsgId);
 
+  setStage(`msg#${msg.id}:jev`);
   const jevRes = await classifyWithJev({
     text: msg.text,
     hasPhoto: msg.hasPhoto,
@@ -210,9 +219,11 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
   }
   const wikiContext = readWikiContext(guessSymbols);
 
+  setStage(`msg#${msg.id}:vision`);
   const visionRes = await extractRoseWithVision({ msg, parentMsg, wikiContext, jevResult: jevRes });
   const rawExtraction = visionRes.parsed;
   const ledger = loadLedger();
+  setStage(`msg#${msg.id}:crosscheck`);
   const crossCheck = await buildCrossCheck(rawExtraction, msg.dateIso);
   const extraction = reconcileExtractionWithMarket(rawExtraction, crossCheck, { msg, parentMsg });
   console.log(
@@ -232,6 +243,7 @@ async function processSingleMessage(client, entity, sourceLabel, sourceId, m, op
   saveProcessedIds(processedIds);
 
   if (options.notifyTelegram) {
+    setStage(`msg#${msg.id}:notify`);
     const origOk = await sendRoseOriginalPost({ msg, parentMsg });
     if (!origOk && (msg.text || msg.mediaFile || parentMsg?.mediaFile)) {
       queuePendingNotify({ kind: 'original', msg, parentMsg });
@@ -322,21 +334,29 @@ async function main() {
   let pollQueued = false;
   const timer = setInterval(() => {
     if (Date.now() - lastPollOkAt > 10 * 60_000) {
-      console.error('[RoseAgent] Watchdog: no healthy Telegram poll for >10m — exiting for PM2 restart.');
+      console.error(
+        `[RoseAgent] Watchdog: no healthy Telegram poll for >10m (stuck stage=${stage.name} for ${Math.round(
+          (Date.now() - stage.since) / 1000
+        )}s, client.connected=${client.connected}) — exiting for PM2 restart.`
+      );
       process.exit(1);
     }
     if (pollQueued) return;
     pollQueued = true;
     enqueue(async () => {
       try {
+        setStage('poll:connect');
         if (!client.connected) {
           await withTimeout(client.connect(), 15_000, 'reconnect');
         }
+        setStage('poll:flush');
         await flushPendingNotifies();
+        setStage('poll:getMessages');
         const recent = await withTimeout(client.getMessages(entity, { limit: 5 }), 20_000, 'poll getMessages');
         for (const m of recent.reverse()) {
           await processSingleMessage(client, entity, sourceLabel, sourceId, m, { notifyTelegram: true });
         }
+        setStage('poll:grade');
         const ledger = loadLedger();
         const reEvents = [];
         const changed = await gradeActiveSignals(ledger, {
@@ -349,6 +369,7 @@ async function main() {
           if (text) await sendTelegramMessage(text);
         }
         lastPollOkAt = Date.now();
+        setStage('idle');
       } catch (err) {
         console.warn('[RoseAgent] Poll error:', err instanceof Error ? err.message : err);
       } finally {

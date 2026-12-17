@@ -519,6 +519,99 @@ export function formatHybridCommandResponse(rawCmd: string, state: HybridLiveSta
   }
 }
 
+interface RoseQualitySummary {
+  n?: number;
+  closed?: number;
+  open?: number;
+  wins?: number;
+  scratches?: number;
+  losses?: number;
+  pf?: number | null;
+  realizedUsd?: number;
+  floatingUsd?: number;
+  mtmUsd?: number;
+  exTop2MtmUsd?: number;
+  topSymbol?: string | null;
+  topSymbolSharePct?: number | null;
+}
+
+interface RoseQualityPortfolio {
+  startEquity?: number;
+  riskPct?: number;
+  maxOpenRiskPct?: number;
+  taken?: number;
+  skipped?: number;
+  mtmEquity?: number;
+  returnPct?: number;
+  maxDdPct?: number;
+}
+
+interface RoseQualityStats {
+  rulesFrozenAt?: string;
+  scratchPct?: number;
+  modeA?: {
+    independent?: RoseQualitySummary;
+    stackedDropped?: number;
+    oos?: RoseQualitySummary;
+    majors?: RoseQualitySummary;
+    alts?: RoseQualitySummary;
+    portfolio?: RoseQualityPortfolio;
+  };
+  selective?: {
+    independent?: RoseQualitySummary;
+    oos?: RoseQualitySummary;
+    portfolio?: RoseQualityPortfolio;
+  };
+  gate?: { pass?: boolean; reasons?: string[] };
+}
+
+export function formatRoseQualityLines(q: RoseQualityStats | undefined): string[] {
+  if (!q || !q.modeA) return [];
+  const usd = (v?: number): string => {
+    const n = Number(v || 0);
+    return `${n >= 0 ? '+' : ''}${n.toFixed(2)}u`;
+  };
+  const pfStr = (v?: number | null): string => (v === null || v === undefined ? '-' : v >= 999 ? '∞' : v.toFixed(2));
+  const row = (label: string, x?: RoseQualitySummary): string =>
+    x
+      ? `• ${label}: ${x.n ?? 0} kèo (${x.closed ?? 0} chốt: ${x.wins ?? 0}T/${x.scratches ?? 0} hòa/${x.losses ?? 0}B · PF ${pfStr(
+          x.pf
+        )}) · Chốt ${usd(x.realizedUsd)} · Đang ${usd(x.floatingUsd)} · Tổng ${usd(x.mtmUsd)} · Bỏ top2 ${usd(x.exTop2MtmUsd)}`
+      : '';
+  const a = q.modeA;
+  const ind = a.independent;
+  const pf = a.portfolio;
+  const frozen = q.rulesFrozenAt ? `${q.rulesFrozenAt.slice(8, 10)}/${q.rulesFrozenAt.slice(5, 7)}` : '?';
+  const lines = ['', '🔬 KIỂM ĐỊNH CHẤT LƯỢNG (Cách A, đã bỏ kèo chồng cùng coin)'];
+  lines.push(row('Độc lập', ind) + (a.stackedDropped ? ` · bỏ ${a.stackedDropped} kèo chồng` : ''));
+  lines.push(row(`Sau ngày chốt luật ${frozen} (ngoài mẫu)`, a.oos));
+  lines.push(row('BTC/ETH', a.majors));
+  lines.push(row('Altcoin', a.alts));
+  if (ind?.topSymbol && ind.topSymbolSharePct !== null && ind.topSymbolSharePct !== undefined) {
+    lines.push(`• Tập trung: ${coin(ind.topSymbol)} chiếm ${ind.topSymbolSharePct.toFixed(0)}% tổng lãi dương`);
+  }
+  if (pf) {
+    lines.push(
+      `• Giả lập ví ${pf.startEquity ?? 100}u (rủi ro ${pf.riskPct ?? 1}%/kèo theo SL giấy, tối đa ${pf.maxOpenRiskPct ?? 5}% mở): ${pf.taken ?? 0} vào · ${pf.skipped ?? 0} bỏ do đủ rủi ro · Lợi nhuận ${
+        (pf.returnPct ?? 0) >= 0 ? '+' : ''
+      }${Number(pf.returnPct ?? 0).toFixed(2)}% · DD ${Number(pf.maxDdPct ?? 0).toFixed(2)}%`
+    );
+  }
+  const sel = q.selective;
+  if (sel?.independent && (sel.independent.n ?? 0) > 0) {
+    lines.push(row('Cách C chọn lọc', sel.independent));
+  }
+  const gate = q.gate;
+  if (gate) {
+    lines.push(
+      gate.pass
+        ? '• ✅ Đạt chuẩn xét dùng (>=30 chốt, >=20 ngoài mẫu, PF>=1.3, bỏ top2 vẫn dương, ví giả lập dương)'
+        : `• ⛔ Chưa đạt chuẩn xét dùng: ${(gate.reasons || []).join('; ')}`
+    );
+  }
+  return lines.filter(Boolean);
+}
+
 export function formatRoseShadowSummary(
   ledgerPath = path.resolve(__dirname, '../../data/rose-brain/shadow-ledger.json')
 ): string {
@@ -561,6 +654,7 @@ export function formatRoseShadowSummary(
           netPnlUsd?: number;
           floatingUsd?: number;
         };
+        quality?: RoseQualityStats;
         selective?: {
           qualified?: number;
           filteredOut?: number;
@@ -662,8 +756,9 @@ export function formatRoseShadowSummary(
       `• Kết quả đã chốt: ${wins} thắng / ${losses} thua (Tỉ lệ thắng: ${wr} · Hệ số lời/lỗ: ${pf})`,
       `• Lãi/lỗ đã chốt ($100/kèo, đã trừ phí): ${fmtSignedUsd(netUsd)}${active > 0 ? ` · Đang chạy: ${fmtSignedUsd(floatingUsd)}` : ''}`,
       '• Quy tắc giấy: ⚡ Ngắn hạn (7d · SL -10% · +10% khóa +2%) | 🏔️ Dài hạn (90d · SL đáy -20%~-35% · +50% trailing · Cách B khóa +2% khi +20%)',
-      '• Tiêu chuẩn tin cậy: Cần >= 30 kèo chốt & PF >= 1.30 mới xét dùng.',
+      ...(st.quality ? [] : ['• Tiêu chuẩn tin cậy: Cần >= 30 kèo chốt & PF >= 1.30 mới xét dùng.']),
     ];
+    lines.push(...formatRoseQualityLines(st.quality));
 
     if (longTermCount > 0) {
       const ltClosedUsd = longTermList

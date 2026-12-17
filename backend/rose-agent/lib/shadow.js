@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { computeQualityStats } = require('./quality');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const BRAIN_DIR = path.join(ROOT, 'data', 'rose-brain');
@@ -187,6 +188,7 @@ function recalcStats(ledger) {
       netPnlUsd: Number(selClosed.reduce((a, v) => a + (v.netPnlUsd || 0), 0).toFixed(2)),
       floatingUsd: Number(selActive.reduce((a, v) => a + (v.livePnlPct || 0), 0).toFixed(2)),
     },
+    quality: computeQualityStats(primary),
   };
 }
 

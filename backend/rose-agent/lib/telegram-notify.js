@@ -4,6 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const TELEGRAM_CAPTION_LIMIT = 1024;
+const SEND_ATTEMPTS = 4;
+
+function describeFetchError(err) {
+  const cause = err?.cause;
+  const code = cause?.code || cause?.name || '';
+  const detail = cause?.message && cause.message !== err?.message ? cause.message : '';
+  return [err?.message || String(err), code, detail].filter(Boolean).join(' | ');
+}
 
 function getTelegramTargets() {
   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -24,7 +32,7 @@ async function sendTelegramMessage(text) {
 
   for (const chatId of chatIds) {
     let sent = false;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
       try {
         const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: 'POST',
@@ -43,10 +51,10 @@ async function sendTelegramMessage(text) {
         }
         console.warn(`[RoseTelegramNotify] Non-ok response for ${chatId}:`, JSON.stringify(data).slice(0, 160));
       } catch (err) {
-        if (attempt === 3) {
-          console.error(`[RoseTelegramNotify] Send failed to ${chatId}:`, err.message);
+        if (attempt === SEND_ATTEMPTS) {
+          console.error(`[RoseTelegramNotify] Send failed to ${chatId} after ${SEND_ATTEMPTS} attempts:`, describeFetchError(err));
         } else {
-          await new Promise((r) => setTimeout(r, attempt * 2500));
+          await new Promise((r) => setTimeout(r, attempt * 4000));
         }
       }
     }
@@ -75,7 +83,7 @@ async function sendTelegramPhoto(photoPath, caption = '') {
 
   for (const chatId of chatIds) {
     let sent = false;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
       try {
         const form = new FormData();
         form.append('chat_id', chatId);
@@ -93,10 +101,10 @@ async function sendTelegramPhoto(photoPath, caption = '') {
         }
         console.warn(`[RoseTelegramNotify] sendPhoto non-ok for ${chatId}:`, JSON.stringify(data).slice(0, 160));
       } catch (err) {
-        if (attempt === 3) {
-          console.error(`[RoseTelegramNotify] sendPhoto failed to ${chatId}:`, err.message);
+        if (attempt === SEND_ATTEMPTS) {
+          console.error(`[RoseTelegramNotify] sendPhoto failed to ${chatId} after ${SEND_ATTEMPTS} attempts:`, describeFetchError(err));
         } else {
-          await new Promise((r) => setTimeout(r, attempt * 2500));
+          await new Promise((r) => setTimeout(r, attempt * 4000));
         }
       }
     }
