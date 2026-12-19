@@ -1,10 +1,4 @@
 {
   "framework": "nextjs",
-  "buildCommand": "npm run build",
-  "rewrites": [
-    {
-      "source": "/api/(.*)",
-      "destination": "http://132.226.2.93/api/$1"
-    }
-  ]
+  "buildCommand": "npm run build"
 }
