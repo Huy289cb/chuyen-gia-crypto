@@ -24,6 +24,7 @@ const {
 } = require('./lib/shadow');
 const {
   sendTelegramMessage,
+  sendTelegramPhoto,
   sendRoseOriginalPost,
   formatRoseAnalysisNotice,
   formatRoseReEntryNotice,
@@ -50,9 +51,15 @@ function loadPendingNotifies() {
   }
 }
 
+const MAX_PENDING_NOTIFIES = 200;
+
 function savePendingNotifies(items) {
   fs.mkdirSync(path.dirname(PENDING_NOTIFY_PATH), { recursive: true });
-  const trimmed = (items || []).slice(-30);
+  const all = items || [];
+  if (all.length > MAX_PENDING_NOTIFIES) {
+    console.warn(`[RoseAgent] Pending notify queue full: dropping ${all.length - MAX_PENDING_NOTIFIES} oldest item(s).`);
+  }
+  const trimmed = all.slice(-MAX_PENDING_NOTIFIES);
   fs.writeFileSync(PENDING_NOTIFY_PATH, JSON.stringify(trimmed, null, 2) + '\n', 'utf8');
 }
 
@@ -61,6 +68,10 @@ function queuePendingNotify(item) {
   list.push({ ...item, queuedAt: new Date().toISOString() });
   savePendingNotifies(list);
 }
+
+// Queue flush uses a single fast attempt per item: the item stays queued on failure and the next 2-minute poll
+// retries it, so a Telegram outage no longer blocks the poll loop for ~70s per item (4 attempts + backoff).
+const FLUSH_SEND_OPTS = { attempts: 1 };
 
 async function flushPendingNotifies() {
   const list = loadPendingNotifies();
@@ -71,9 +82,15 @@ async function flushPendingNotifies() {
     let ok = false;
     try {
       if (item.kind === 'original') {
-        ok = await sendRoseOriginalPost({ msg: item.msg, parentMsg: item.parentMsg || null });
+        ok = await sendRoseOriginalPost(
+          { msg: item.msg, parentMsg: item.parentMsg || null },
+          {
+            sendPhotoFn: (file, caption) => sendTelegramPhoto(file, caption, FLUSH_SEND_OPTS),
+            sendMessageFn: (text) => sendTelegramMessage(text, FLUSH_SEND_OPTS),
+          }
+        );
       } else if (item.kind === 'text' && item.text) {
-        ok = await sendTelegramMessage(item.text);
+        ok = await sendTelegramMessage(item.text, FLUSH_SEND_OPTS);
       } else {
         ok = true;
       }
@@ -86,6 +103,16 @@ async function flushPendingNotifies() {
     }
   }
   savePendingNotifies(remaining);
+}
+
+/** Re-entry (SPAWNED/FILLED/CLOSED/MISSED) notices: queue on failure instead of dropping them. */
+async function notifyReEntryEvents(events) {
+  for (const evt of events || []) {
+    const text = formatRoseReEntryNotice(evt);
+    if (!text) continue;
+    const ok = await sendTelegramMessage(text);
+    if (!ok) queuePendingNotify({ kind: 'text', text });
+  }
 }
 
 function withTimeout(promise, ms, label) {
@@ -304,8 +331,13 @@ async function main() {
 
   // Run initial Shadow grading pass
   const ledgerInit = loadLedger();
-  const changedInit = await gradeActiveSignals(ledgerInit, (closedSig) => recordOutcomeToWiki(closedSig, ledgerInit));
+  const reEventsInit = [];
+  const changedInit = await gradeActiveSignals(ledgerInit, {
+    onClosed: (closedSig) => recordOutcomeToWiki(closedSig, ledgerInit),
+    onReEntryEvent: (evt) => reEventsInit.push(evt),
+  });
   if (changedInit) saveLedger(ledgerInit);
+  await notifyReEntryEvents(reEventsInit);
 
   if (backfillOnly) {
     console.log('[RoseAgent] Backfill-only run complete.');
@@ -364,10 +396,7 @@ async function main() {
           onReEntryEvent: (evt) => reEvents.push(evt),
         });
         if (changed) saveLedger(ledger);
-        for (const evt of reEvents) {
-          const text = formatRoseReEntryNotice(evt);
-          if (text) await sendTelegramMessage(text);
-        }
+        await notifyReEntryEvents(reEvents);
         lastPollOkAt = Date.now();
         setStage('idle');
       } catch (err) {

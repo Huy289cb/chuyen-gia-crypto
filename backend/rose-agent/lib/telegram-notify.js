@@ -23,7 +23,8 @@ function getTelegramTargets() {
   return { token, chatIds };
 }
 
-async function sendTelegramMessage(text) {
+async function sendTelegramMessage(text, opts = {}) {
+  const attempts = Math.max(1, Number(opts.attempts) || SEND_ATTEMPTS);
   const { token, chatIds } = getTelegramTargets();
   if (!token || chatIds.length === 0 || !text || !text.trim()) return false;
 
@@ -32,7 +33,7 @@ async function sendTelegramMessage(text) {
 
   for (const chatId of chatIds) {
     let sent = false;
-    for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
           method: 'POST',
@@ -51,8 +52,8 @@ async function sendTelegramMessage(text) {
         }
         console.warn(`[RoseTelegramNotify] Non-ok response for ${chatId}:`, JSON.stringify(data).slice(0, 160));
       } catch (err) {
-        if (attempt === SEND_ATTEMPTS) {
-          console.error(`[RoseTelegramNotify] Send failed to ${chatId} after ${SEND_ATTEMPTS} attempts:`, describeFetchError(err));
+        if (attempt === attempts) {
+          console.error(`[RoseTelegramNotify] Send failed to ${chatId} after ${attempts} attempt(s):`, describeFetchError(err));
         } else {
           await new Promise((r) => setTimeout(r, attempt * 4000));
         }
@@ -63,7 +64,8 @@ async function sendTelegramMessage(text) {
   return allOk;
 }
 
-async function sendTelegramPhoto(photoPath, caption = '') {
+async function sendTelegramPhoto(photoPath, caption = '', opts = {}) {
+  const attempts = Math.max(1, Number(opts.attempts) || SEND_ATTEMPTS);
   const { token, chatIds } = getTelegramTargets();
   if (!token || chatIds.length === 0 || !photoPath || !fs.existsSync(photoPath)) return false;
 
@@ -83,7 +85,7 @@ async function sendTelegramPhoto(photoPath, caption = '') {
 
   for (const chatId of chatIds) {
     let sent = false;
-    for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         const form = new FormData();
         form.append('chat_id', chatId);
@@ -101,8 +103,8 @@ async function sendTelegramPhoto(photoPath, caption = '') {
         }
         console.warn(`[RoseTelegramNotify] sendPhoto non-ok for ${chatId}:`, JSON.stringify(data).slice(0, 160));
       } catch (err) {
-        if (attempt === SEND_ATTEMPTS) {
-          console.error(`[RoseTelegramNotify] sendPhoto failed to ${chatId} after ${SEND_ATTEMPTS} attempts:`, describeFetchError(err));
+        if (attempt === attempts) {
+          console.error(`[RoseTelegramNotify] sendPhoto failed to ${chatId} after ${attempts} attempt(s):`, describeFetchError(err));
         } else {
           await new Promise((r) => setTimeout(r, attempt * 4000));
         }
