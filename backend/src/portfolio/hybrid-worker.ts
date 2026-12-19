@@ -88,6 +88,12 @@ export const PROFIT_LOCK_COOLDOWN_MS = TURTLE_COOLDOWN_MS;
 export const WATCHDOG_TIMEOUT_MS = 35_000;
 export const FUNDING_RATE_CAP = 0.0005; // +/- 0.05% per 8h
 const RECONCILIATION_INTERVAL_TICKS = 300; // 15 minutes
+/** Daily-loss breach must persist this long after an on-demand TRANSFER sync before the breaker trips. */
+const BREAKER_CONFIRM_MS = 10_000;
+/** daily_close: re-run the day's scan (60s apart) this many times when some symbols' closed candles are unavailable. */
+const DAILY_SCAN_MISSING_CANDLE_RETRIES = 3;
+/** While latched, retry flattening non-exempt positions at most this often. */
+const BREAKER_FLATTEN_RETRY_MS = 30_000;
 const REGIME_ALIGNMENT_TICKS = 200; // 10 minutes
 const CANDLE_BACKGROUND_REFRESH_MS = 10 * 60_000;
 const MAX_PERSISTED_NOTICES = 500;
@@ -119,6 +125,8 @@ export interface HybridLiveState {
       ratchetTier?: RatchetTier;
       entryTime?: number;
       partialTpDone?: boolean;
+      /** daily_close mode: last closed-day key already applied to the trail */
+      lastTrailDay?: string;
     }
   >;
   btcGridLevels: Array<{ entryPrice: number; qty: number; tpPrice: number }>;
@@ -436,25 +444,33 @@ export class CandleRamCache {
 }
 
 /** Fetches 100 daily Binance Futures kline bars for a symbol. */
-export async function fetchCandles1d(symbol: string, limit = DAILY_KLINE_FETCH_LIMIT): Promise<DailyKlineBar[] | null> {
+/** Like fetchCandles1d, but tells a young/short listing (insufficient=true) apart from a failed request. */
+export async function fetchCandles1dResult(
+  symbol: string,
+  limit = DAILY_KLINE_FETCH_LIMIT
+): Promise<{ data: DailyKlineBar[] | null; insufficient: boolean }> {
   try {
     const res = await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=1d&limit=${limit}`, {
       signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) {
       console.warn(`[HybridLiveWorker] fetchCandles1d ${symbol} failed: HTTP ${res.status}`);
-      return null;
+      return { data: null, insufficient: false };
     }
     const data = (await res.json()) as DailyKlineBar[];
     if (!Array.isArray(data) || data.length < 15) {
       console.warn(`[HybridLiveWorker] fetchCandles1d ${symbol} insufficient candles: ${Array.isArray(data) ? data.length : 'not an array'}`);
-      return null;
+      return { data: null, insufficient: Array.isArray(data) };
     }
-    return data;
+    return { data, insufficient: false };
   } catch (err) {
     console.warn(`[HybridLiveWorker] fetchCandles1d ${symbol} error:`, err instanceof Error ? err.message : err);
-    return null;
+    return { data: null, insufficient: false };
   }
+}
+
+export async function fetchCandles1d(symbol: string, limit = DAILY_KLINE_FETCH_LIMIT): Promise<DailyKlineBar[] | null> {
+  return (await fetchCandles1dResult(symbol, limit)).data;
 }
 
 export async function fetch14dReturn(symbol: string): Promise<number | null> {
@@ -736,6 +752,11 @@ export class HybridLiveWorker {
   private worstDayPnl = 0;
   private currentDay = '';
   private breakerLatched = false;
+  /** First tick (ms) the daily-loss breach was seen; 0 = no pending breach. */
+  private breakerPendingSince = 0;
+  /** Breach must persist this long (after a cash-flow sync) before the breaker trips. Tests set 0. */
+  private breakerConfirmMs = BREAKER_CONFIRM_MS;
+  private breakerFlattenRetryAt = 0;
   private lastMomentumRegime: HybridLiveState['momentumRegime'];
   private sentNotices = new Set<string>();
   private noticesLoaded = false;
@@ -752,6 +773,7 @@ export class HybridLiveWorker {
   private lastScanBucket4h = '';
   private readonly turtleMode: TurtleExecutionMode = resolveTurtleExecutionMode();
   private dailyScanRetryAt = 0;
+  private dailyScanMissingRetries = 0;
   private closedCandleRetryAt = new Map<string, number>();
   private nativeStops = new Set<string>();
   private stopRetryAt = new Map<string, number>();
@@ -936,11 +958,16 @@ export class HybridLiveWorker {
                 console.error('[HybridLiveWorker] 3 consecutive tick watchdog timeouts — exiting for PM2 recovery.');
                 process.exit(1);
               }
+              // Never start a new tick while the timed-out one may still be placing/closing orders (overlap risk).
+              // If it is still hung after another 2x watchdog window, exit and let PM2 restart from persisted state.
               setTimeout(() => {
                 if (tickInFlightId === myTickId && this.tickInProgress) {
-                  this.tickInProgress = false;
+                  console.error(
+                    `[HybridLiveWorker] Timed-out tick still running after ${(WATCHDOG_TIMEOUT_MS * 3) / 1000}s — exiting for PM2 recovery instead of overlapping ticks.`
+                  );
+                  process.exit(1);
                 }
-              }, WATCHDOG_TIMEOUT_MS).unref();
+              }, WATCHDOG_TIMEOUT_MS * 2).unref();
             }
           } else {
             this.tickInProgress = false;
@@ -1087,6 +1114,7 @@ export class HybridLiveWorker {
               tier: pos.ratchetTier || 'initial',
               entryTime: pos.entryTime || Date.now(),
               partialTpDone: pos.partialTpDone === true,
+              lastTrailDay: typeof pos.lastTrailDay === 'string' ? pos.lastTrailDay : undefined,
             });
           }
         }
@@ -1386,47 +1414,98 @@ export class HybridLiveWorker {
         this.lastState = diskState;
       }
 
-      try {
-        const { newDeposits, newWithdrawals } = await this.cashFlowManager.syncFromBroker(this.broker);
-        const liveEquity = parseFloat(account.totalMarginBalance || account.totalWalletBalance || '0') || this.dayStartEquity;
-        const todayUtc = this.getUtcDay();
-
-        for (const dep of newDeposits) {
-          if (dep.dateUtc === todayUtc) this.dayStartEquity += dep.amount;
-          const summary = this.cashFlowManager.getSummary(liveEquity);
-          await sendHybridTelegram(
-            formatHybridCashFlowNotice({
-              type: 'DEPOSIT',
-              amount: dep.amount,
-              tranId: dep.tranId,
-              cumulativeDeposits: summary.cumulativeDeposits,
-              strategyNetPnl: summary.strategyNetPnl,
-              strategyRoiPct: summary.strategyRoiPct,
-              accountEquity: liveEquity,
-            })
-          );
-        }
-        for (const w of newWithdrawals) {
-          if (w.dateUtc === todayUtc) this.dayStartEquity = Math.max(0, this.dayStartEquity - w.amount);
-          const summary = this.cashFlowManager.getSummary(liveEquity);
-          await sendHybridTelegram(
-            formatHybridCashFlowNotice({
-              type: 'WITHDRAWAL',
-              amount: w.amount,
-              tranId: w.tranId,
-              cumulativeDeposits: summary.cumulativeDeposits,
-              strategyNetPnl: summary.strategyNetPnl,
-              strategyRoiPct: summary.strategyRoiPct,
-              accountEquity: liveEquity,
-            })
-          );
-        }
-      } catch (cfErr) {
-        console.warn('[HybridLiveWorker] [CashFlow] Sync error during reconciliation:', cfErr);
-      }
+      await this.syncCashFlows(parseFloat(account.totalMarginBalance || account.totalWalletBalance || '0') || this.dayStartEquity);
     } catch (err) {
       console.error('[HybridLiveWorker] [CrossReconciliation] Error:', err instanceof Error ? err.message : err);
     }
+  }
+
+  /**
+   * Pulls new Binance TRANSFER records (idempotent by tranId) and shifts today's day anchor by same-day
+   * deposits/withdrawals so external cash flows never count as trading PnL (breaker input).
+   * Returns the net amount applied to today's anchor (deposits positive, withdrawals negative).
+   */
+  private async syncCashFlows(liveEquity: number): Promise<number> {
+    let appliedToday = 0;
+    try {
+      const { newDeposits, newWithdrawals } = await this.cashFlowManager.syncFromBroker(this.broker);
+      const todayUtc = this.getUtcDay();
+      const flows = [
+        ...newDeposits.map((f) => ({ f, type: 'DEPOSIT' as const })),
+        ...newWithdrawals.map((f) => ({ f, type: 'WITHDRAWAL' as const })),
+      ];
+      for (const { f, type } of flows) {
+        if (f.dateUtc === todayUtc) {
+          if (type === 'DEPOSIT') {
+            this.dayStartEquity += f.amount;
+            appliedToday += f.amount;
+          } else {
+            this.dayStartEquity = Math.max(0, this.dayStartEquity - f.amount);
+            appliedToday -= f.amount;
+          }
+        }
+        const summary = this.cashFlowManager.getSummary(liveEquity);
+        // Fire-and-forget: a slow Telegram API must not delay the breaker check that may be waiting on this sync.
+        void sendHybridTelegram(
+          formatHybridCashFlowNotice({
+            type,
+            amount: f.amount,
+            tranId: f.tranId,
+            cumulativeDeposits: summary.cumulativeDeposits,
+            strategyNetPnl: summary.strategyNetPnl,
+            strategyRoiPct: summary.strategyRoiPct,
+            accountEquity: liveEquity,
+          })
+        ).catch((err) => console.warn('[HybridLiveWorker] [CashFlow] Telegram notice failed:', err instanceof Error ? err.message : err));
+      }
+    } catch (cfErr) {
+      console.warn('[HybridLiveWorker] [CashFlow] Sync error:', cfErr);
+    }
+    return appliedToday;
+  }
+
+  /**
+   * Circuit-breaker flatten: market-closes every open position except locked-profit winners (SL >= +1% over entry).
+   * Throws nothing; returns which symbols were closed, preserved, or failed (to be retried while latched).
+   */
+  private async flattenForBreaker(
+    positions: LivePosition[],
+    closedThisTick: Set<string>,
+    posMap: HybridLiveState['positions'],
+    quiet: boolean
+  ): Promise<{ closed: string[]; preserved: string[]; failed: string[] }> {
+    const closed: string[] = [];
+    const preserved: string[] = [];
+    const failed: string[] = [];
+    for (const p of positions) {
+      if (closedThisTick.has(p.symbol)) continue;
+      const qty = parseFloat(p.positionAmt);
+      if (!Number.isFinite(qty) || Math.abs(qty) === 0) continue;
+      const side: TurtleSide = qty > 0 ? 'LONG' : 'SHORT';
+      const entry = parseFloat(p.entryPrice);
+      const rState = this.ratchetState.get(p.symbol);
+      const slPrice = rState?.currentSl ?? posMap[p.symbol]?.slPrice ?? entry;
+
+      if (p.symbol !== 'BTCUSDT' && isPositionLockedWinner(side, entry, slPrice)) {
+        if (!quiet) {
+          console.log(`[HybridLiveWorker] [BreakerExemption] Preserving locked-profit ${side} winner ${p.symbol} (SL=${slPrice} >= +1% over entry=${entry})`);
+        }
+        preserved.push(p.symbol);
+        continue;
+      }
+
+      try {
+        await this.closePositionAtMarket(p.symbol, qty, 'breaker', true);
+        delete posMap[p.symbol];
+        closedThisTick.add(p.symbol);
+        closed.push(p.symbol);
+        if (quiet) console.warn(`[HybridLiveWorker] [Breaker] Retry flatten closed ${p.symbol}.`);
+      } catch (err) {
+        failed.push(p.symbol);
+        console.error(`[HybridLiveWorker] Breaker flatten error for ${p.symbol}:`, err);
+      }
+    }
+    return { closed, preserved, failed };
   }
 
   private async ensureSafeLeverage(symbol: string): Promise<void> {
@@ -1528,6 +1607,8 @@ export class HybridLiveWorker {
         tier: 'initial',
         entryTime: Date.now(),
         partialTpDone: false,
+        // daily_close: the signal candle is already "applied"; the first trail update uses the NEXT closed candle
+        lastTrailDay: this.turtleMode === 'daily_close' ? getLastClosedDayKeyUtc() ?? undefined : undefined,
       });
       this.nativeStops.delete(sym);
       await this.syncNativeStopLoss(sym, signedQty, slPrice);
@@ -1650,6 +1731,7 @@ export class HybridLiveWorker {
       const needShorts = !regime.shortBlocked ? Math.max(0, regime.shortSlots - curShorts) : 0;
 
       const openedPositions: Array<{ symbol: string; side: TurtleSide; qty: number; entryPrice: number; slPrice: number }> = [];
+      let unavailableSymbols: string[] = [];
 
       if (needLongs > 0 || needShorts > 0) {
         const universe = this.dynamicUniverseScanner
@@ -1671,15 +1753,22 @@ export class HybridLiveWorker {
 
         const longCands: TurtleCandidate[] = [];
         const shortCands: TurtleCandidate[] = [];
+        unavailableSymbols = [];
 
         for (const sym of universe) {
           if (excludeSet.has(sym)) continue;
           let candles = this.candleCache.getCandles(sym);
           if (!candles) {
-            candles = await fetchCandles1d(sym);
+            const fetched = await fetchCandles1dResult(sym);
+            candles = fetched.data;
             if (candles) this.candleCache.setCandles(sym, candles);
+            else if (fetched.insufficient) continue; // young listing (< 15 daily bars): genuinely no signal
           }
-          if (!candles || candles.length < MIN_DAILY_BARS_FOR_TURTLE) continue;
+          if (!candles) {
+            unavailableSymbols.push(sym);
+            continue;
+          }
+          if (candles.length < MIN_DAILY_BARS_FOR_TURTLE) continue;
 
           let ind: ReturnType<typeof computeTurtleIndicators>;
           if (dailyMode) {
@@ -1692,6 +1781,11 @@ export class HybridLiveWorker {
               }
             }
             ind = computeTurtleDailyCloseIndicators(candles);
+            if (!ind && !getClosedDailyCandles(candles)) {
+              // Fetch failed and the cache has no bar for the just-closed day: not a "no signal", a missing input.
+              unavailableSymbols.push(sym);
+              continue;
+            }
           } else {
             const stat = stats24h.get(sym);
             ind = computeTurtleIndicators(candles, {
@@ -1755,11 +1849,24 @@ export class HybridLiveWorker {
       }
 
       const bucket = dailyMode ? getLastClosedDayKeyUtc() ?? this.lastScanBucket4h : getCurrent4hBucketUtc();
-      if (allowEntries) {
+      const missingTag = unavailableSymbols.length > 0 ? `, candles unavailable=${unavailableSymbols.length} [${unavailableSymbols.join(',')}]` : '';
+      const retryForMissing =
+        allowEntries &&
+        dailyMode &&
+        unavailableSymbols.length > 0 &&
+        this.dailyScanMissingRetries < DAILY_SCAN_MISSING_CANDLE_RETRIES;
+      if (retryForMissing) {
+        // Leave the day un-scanned so the tick loop retries in 60s instead of silently skipping these symbols for 24h.
+        this.dailyScanMissingRetries++;
+        console.warn(
+          `[HybridLiveWorker] [TurtleDaily] Scan ${bucket} incomplete (closed=${closedSymbols.length}, opened=${openedPositions.length}${missingTag}); retry ${this.dailyScanMissingRetries}/${DAILY_SCAN_MISSING_CANDLE_RETRIES} in 60s.`
+        );
+      } else if (allowEntries) {
         this.lastScanBucket4h = bucket;
+        this.dailyScanMissingRetries = 0;
       }
-      console.log(
-        `[HybridLiveWorker] [${dailyMode ? 'TurtleDaily' : 'Turtle4h'}] Scan ${bucket} UTC complete: regime=${regime.mode} (L=${regime.longSlots}, S=${regime.shortSlots}), closed=${closedSymbols.length}, opened=${openedPositions.length}`
+      if (!retryForMissing) console.log(
+        `[HybridLiveWorker] [${dailyMode ? 'TurtleDaily' : 'Turtle4h'}] Scan ${bucket} UTC complete: regime=${regime.mode} (L=${regime.longSlots}, S=${regime.shortSlots}), closed=${closedSymbols.length}, opened=${openedPositions.length}${missingTag}`
       );
 
       if (closedSymbols.length > 0 || openedPositions.length > 0) {
@@ -1957,8 +2064,8 @@ export class HybridLiveWorker {
 
     const closedThisTick = new Set<string>();
 
-    // 2. LLM Event Shield Emergency Close Check
-    if (!this.breakerLatched) {
+    // 2. LLM Event Shield Emergency Close Check (risk-reducing, so it also runs while the breaker is latched)
+    {
       const emergencySymbols = this.eventShield.getEmergencyCloseSymbols();
       for (const sym of emergencySymbols) {
         const pos = activePositions.find((p) => p.symbol === sym);
@@ -2201,7 +2308,8 @@ export class HybridLiveWorker {
             `[HybridLiveWorker] [Chandelier ${CHANDELIER_ATR_MULT}x ATR] ${p.symbol} (${side}): SL ${oldSl.toFixed(6)} -> ${ch.targetSl.toFixed(6)} (${ch.tier.toUpperCase()}, MaxRet: +${(rState.maxRet * 100).toFixed(1)}%)`
           );
 
-          if (!this.breakerLatched) {
+          // Keep the venue stop in step with the trail even while the breaker is latched (exempt locked winners).
+          {
             const replaced = await this.replaceNativeStopLoss(p.symbol, qty, ch.targetSl);
             if (!replaced) this.nativeStops.delete(p.symbol);
             if (ch.tier !== 'initial' && !didPartialTpThisTick) {
@@ -2218,7 +2326,7 @@ export class HybridLiveWorker {
               });
             }
           }
-        } else if (didPartialTpThisTick && !this.breakerLatched) {
+        } else if (didPartialTpThisTick) {
           // Shrink Binance native STOP_MARKET quantity to match remaining 50% slice immediately
           const replaced = await this.replaceNativeStopLoss(p.symbol, qty, rState.currentSl);
           if (!replaced) this.nativeStops.delete(p.symbol);
@@ -2250,11 +2358,11 @@ export class HybridLiveWorker {
         ratchetTier,
         entryTime: p.symbol !== 'BTCUSDT' ? this.ratchetState.get(p.symbol)?.entryTime : undefined,
         partialTpDone,
+        lastTrailDay: p.symbol !== 'BTCUSDT' ? this.ratchetState.get(p.symbol)?.lastTrailDay : undefined,
       };
 
-      if (!this.breakerLatched) {
-        void this.syncNativeStopLoss(p.symbol, qty, slPrice);
-      }
+      // Venue stop + software fallback stay armed while the breaker is latched: the latch only blocks new risk.
+      void this.syncNativeStopLoss(p.symbol, qty, slPrice);
 
       const hasVerifiedVenueStop = this.nativeStops.has(p.symbol);
       const fallbackHit =
@@ -2262,7 +2370,7 @@ export class HybridLiveWorker {
           ? mark <= (hasVerifiedVenueStop ? Math.min(slPrice - tickSize, slPrice * 0.998) : slPrice)
           : mark >= (hasVerifiedVenueStop ? Math.max(slPrice + tickSize, slPrice * 1.002) : slPrice);
 
-      if (!this.breakerLatched && p.symbol !== 'BTCUSDT' && fallbackHit) {
+      if (p.symbol !== 'BTCUSDT' && fallbackHit) {
         console.warn(`[HybridLiveWorker] STOP LOSS TRIGGERED (${side}) for ${p.symbol}: Mark=${mark} vs SL=${slPrice}`);
         try {
           await this.closePositionAtMarket(p.symbol, qty, 'sl', true);
@@ -2306,47 +2414,70 @@ export class HybridLiveWorker {
       }
     }
 
-    const currentDayPnl = accountEquity - this.dayStartEquity;
-    this.worstDayPnl = Math.min(this.worstDayPnl, currentDayPnl);
-    const dailyLossLimitUsd = this.compoundingManager.computeDailyLossLimit(this.dayStartEquity);
+    let currentDayPnl = accountEquity - this.dayStartEquity;
+    let dailyLossLimitUsd = this.compoundingManager.computeDailyLossLimit(this.dayStartEquity);
 
     // 5. Daily Circuit Breaker (-12%, floor 12u) WITH Locked-Winner Exemption (>= +1% SL preserved!)
+    // A same-day transfer out of the futures wallet looks exactly like a loss to (equity - dayStartEquity), and the
+    // 15-minute reconciliation is too slow to catch it. Before tripping: sync TRANSFER income now (shifts the day
+    // anchor), then require the breach to persist for breakerConfirmMs in case the income record lags the transfer.
+    let breakerConfirmed = false;
     if (!this.breakerLatched && currentDayPnl <= -dailyLossLimitUsd) {
+      const applied = await this.syncCashFlows(accountEquity);
+      if (applied !== 0) {
+        currentDayPnl = accountEquity - this.dayStartEquity;
+        dailyLossLimitUsd = this.compoundingManager.computeDailyLossLimit(this.dayStartEquity);
+        console.warn(
+          `[HybridLiveWorker] [BreakerGuard] Same-day cash flow ${applied >= 0 ? '+' : ''}${applied.toFixed(2)}u applied; Day PnL now ${currentDayPnl.toFixed(2)}u.`
+        );
+      }
+      if (currentDayPnl <= -dailyLossLimitUsd) {
+        if (this.breakerPendingSince === 0) {
+          this.breakerPendingSince = Date.now();
+          if (this.breakerConfirmMs > 0) {
+            console.warn(
+              `[HybridLiveWorker] [BreakerGuard] Day PnL=${currentDayPnl.toFixed(2)} <= -${dailyLossLimitUsd.toFixed(2)} USDT; confirming for ${this.breakerConfirmMs / 1000}s (cash-flow check).`
+            );
+          }
+        }
+        breakerConfirmed = Date.now() - this.breakerPendingSince >= this.breakerConfirmMs;
+      } else {
+        this.breakerPendingSince = 0;
+      }
+    } else {
+      this.breakerPendingSince = 0;
+    }
+    this.worstDayPnl = Math.min(this.worstDayPnl, currentDayPnl);
+
+    if (breakerConfirmed) {
       console.error(`[HybridLiveWorker] CIRCUIT BREAKER TRIGGERED! Day PnL=${currentDayPnl.toFixed(2)} <= -${dailyLossLimitUsd.toFixed(2)} USDT.`);
       this.breakerLatched = true;
-      let breakerOk = true;
-      const preservedLocked: string[] = [];
-
-      for (const p of latestActivePositions) {
-        if (closedThisTick.has(p.symbol)) continue;
-        const qty = parseFloat(p.positionAmt);
-        if (Math.abs(qty) === 0) continue;
-        const side: TurtleSide = qty > 0 ? 'LONG' : 'SHORT';
-        const entry = parseFloat(p.entryPrice);
-        const rState = this.ratchetState.get(p.symbol);
-        const slPrice = rState?.currentSl ?? posMap[p.symbol]?.slPrice ?? entry;
-
-        if (p.symbol !== 'BTCUSDT' && isPositionLockedWinner(side, entry, slPrice)) {
-          console.log(`[HybridLiveWorker] [BreakerExemption] Preserving locked-profit ${side} winner ${p.symbol} (SL=${slPrice} >= +1% over entry=${entry})`);
-          preservedLocked.push(p.symbol);
-          continue;
-        }
-
-        try {
-          await this.closePositionAtMarket(p.symbol, qty, 'breaker', true);
-          delete posMap[p.symbol];
-        } catch (err) {
-          breakerOk = false;
-          console.error(`[HybridLiveWorker] Breaker flatten error for ${p.symbol}:`, err);
-        }
-      }
-      if (preservedLocked.length === 0) {
+      this.breakerPendingSince = 0;
+      const res = await this.flattenForBreaker(latestActivePositions, closedThisTick, posMap, false);
+      this.breakerFlattenRetryAt = Date.now() + BREAKER_FLATTEN_RETRY_MS;
+      if (res.preserved.length === 0) {
         this.btcGridLevels = [];
       }
       alerts.push({
         key: `breaker:${today}`,
-        text: formatHybridBreakerNotice(currentDayPnl, breakerOk, dailyLossLimitUsd, preservedLocked),
+        text: formatHybridBreakerNotice(currentDayPnl, res.failed.length === 0, dailyLossLimitUsd, res.preserved),
       });
+    } else if (this.breakerLatched && Date.now() >= this.breakerFlattenRetryAt) {
+      // Latched: only locked-profit winners may stay open. Retry any flatten that failed (or anything left over
+      // after a restart) instead of leaving it to the venue stop alone until the UTC day rolls.
+      const res = await this.flattenForBreaker(latestActivePositions, closedThisTick, posMap, true);
+      if (res.closed.length > 0 || res.failed.length > 0) {
+        this.breakerFlattenRetryAt = Date.now() + BREAKER_FLATTEN_RETRY_MS;
+      }
+      for (const sym of res.closed) {
+        alerts.push({ key: `breaker-retry:${today}:${sym}`, text: `🛑 [BREAKER] Đã đóng nốt ${sym} (lần thử lại sau khi ngắt mạch).` });
+      }
+      for (const sym of res.failed) {
+        alerts.push({
+          key: `breaker-retry-fail:${today}:${sym}`,
+          text: `⚠️ [BREAKER] Chưa đóng được ${sym} sau khi ngắt mạch; bot tiếp tục thử lại mỗi ${BREAKER_FLATTEN_RETRY_MS / 1000}s. Stop sàn vẫn được duy trì.`,
+        });
+      }
     }
 
     const activeUniverse = this.dynamicUniverseScanner.getUniverse();

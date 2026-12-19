@@ -373,6 +373,8 @@ describe('v2.1.0 Strategy: O2+O3_R3.5% @4h (Turtle15 Dual L/S)', () => {
       cancelAlgoOrder: vi.fn().mockResolvedValue({ code: 200 }),
     };
     (worker as unknown as { broker: LiveBroker }).broker = mockBroker as LiveBroker;
+    // Trip on the first breaching tick (the 10s cash-flow confirmation window is covered in breaker-cashflow-guard.test.ts)
+    (worker as unknown as { breakerConfirmMs: number }).breakerConfirmMs = 0;
 
     const btcDownCloses = Array.from({ length: 100 }, (_, i) => (i < 60 ? 72000 : 72000 - (i - 59) * 260));
     const originalFetch = global.fetch;

@@ -511,6 +511,8 @@ describe('v2.1.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', ()
       cancelAlgoOrder: vi.fn().mockResolvedValue({ code: 200 }),
     };
     (worker as unknown as { broker: LiveBroker }).broker = mockBroker as LiveBroker;
+    // Trip on the first breaching tick (the 10s cash-flow confirmation window is covered in breaker-cashflow-guard.test.ts)
+    (worker as unknown as { breakerConfirmMs: number }).breakerConfirmMs = 0;
 
     const originalFetch = global.fetch;
     global.fetch = vi.fn().mockImplementation((url: string) => {
@@ -522,6 +524,10 @@ describe('v2.1.0 Safety Guards, Venue Stop Ordering & Worker Reconciliation', ()
           '1000', 0, '5000000000',
         ]);
         return Promise.resolve({ ok: true, json: () => Promise.resolve(bars) } as Response);
+      }
+      if (url.includes('klines') && url.includes('NEARUSDT')) {
+        // Candle prefetch must see the synthetic NEAR bars, not real Binance data (NEARUSDT is a live symbol)
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(nearBars) } as Response);
       }
       if (url.includes('ticker/24hr') && url.includes('BTCUSDT')) {
         return Promise.resolve({ ok: true, json: () => Promise.resolve({ priceChangePercent: '1.2' }) } as Response);

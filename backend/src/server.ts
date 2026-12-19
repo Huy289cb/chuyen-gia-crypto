@@ -41,12 +41,15 @@ async function startServer() {
   const app = createApp();
 
   // Start HTTP server
-  const server = app.listen(appConfig.port, '0.0.0.0', () => {
+  // Loopback by default: public traffic must come through the nginx reverse proxy, never straight to :3000.
+  // Set API_HOST=0.0.0.0 only for containers/LAN setups that need it.
+  const listenHost = process.env.API_HOST?.trim() || '127.0.0.1';
+  const server = app.listen(appConfig.port, listenHost, () => {
     console.log('=================================');
     console.log('  Crypto Analyzer API Server');
     console.log('=================================');
     console.log(`Environment: ${appConfig.nodeEnv}`);
-    console.log(`Port: ${appConfig.port}`);
+    console.log(`Listen: ${listenHost}:${appConfig.port}`);
     console.log(`Process Type: API`);
     console.log(`Database: ${appConfig.databaseUrl ? 'configured' : 'NOT CONFIGURED'}`);
     console.log('');

@@ -234,4 +234,43 @@ describe('v2.2.0 daily-close worker', () => {
     expect(st.currentSl).toBeGreaterThan(90);
     expect(st.partialTpDone).toBe(false);
   });
+
+  it('retries the day scan (60s apart, max 3) when a symbol\'s closed candle is unavailable, without re-entering', async () => {
+    const { worker } = makeWorker('2026-12-15');
+    const w = worker as unknown as Record<string, unknown>;
+    w.dynamicUniverseScanner = { getUniverse: () => ['NEARUSDT', 'GONEUSDT', 'YOUNGUSDT'], getState: () => ({ lastUpdatedAt: new Date(NOW).toISOString() }) };
+    const calls: string[] = [];
+    let held = false;
+    mockFetch(bars(99, { yesterday: { open: 4.9, high: 5.7, low: 4.9, close: 5.6, qv: 30_000_000 }, today: { open: 5.6, high: 5.7, low: 5.5, close: 5.6 } }), calls);
+    const base = global.fetch as unknown as (url: string) => Promise<Response>;
+    global.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('klines') && url.includes('GONEUSDT')) return Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({}) } as Response);
+      if (url.includes('klines') && url.includes('YOUNGUSDT')) return Promise.resolve(okJson(bars(5))); // young listing: no signal, not "missing"
+      return base(url);
+    }) as unknown as typeof global.fetch;
+    const broker = mockBroker(
+      () => (held ? [{ symbol: 'NEARUSDT', positionAmt: '3', entryPrice: '5.6', markPrice: '5.6', positionSide: 'BOTH' }] : []),
+      (o) => { if (o.side === 'BUY') held = true; }
+    );
+    (worker as unknown as { broker: LiveBroker }).broker = broker as unknown as LiveBroker;
+    const tick = () => (worker as unknown as { tick: () => Promise<void> }).tick();
+    const scanKey = () => (worker as unknown as { lastScanBucket4h: string }).lastScanBucket4h;
+
+    await tick();
+    expect(broker.submitMarketOrder).toHaveBeenCalledTimes(1); // available symbols still trade on the first pass
+    expect(scanKey()).toBe('2026-12-15'); // day left open for a retry
+
+    await tick(); // inside the 60s retry gap: no rescan
+    const gonePolls = () => calls.length;
+    const before = gonePolls();
+    expect(scanKey()).toBe('2026-12-15');
+
+    for (let i = 1; i <= 3; i++) {
+      vi.setSystemTime(NOW + i * 61_000);
+      await tick();
+    }
+    expect(gonePolls()).toBeGreaterThan(before);
+    expect(scanKey()).toBe(YKEY); // gives up after 3 retries instead of blocking the day
+    expect(broker.submitMarketOrder).toHaveBeenCalledTimes(1); // retries never duplicate an entry
+  });
 });
